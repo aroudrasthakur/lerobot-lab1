@@ -3,6 +3,7 @@ name = "cse4360"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "lerobot[feetech]==0.3.2",
     "mujoco>=3.3",
     "numpy>=1.26",
 ]

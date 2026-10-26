@@ -1,6 +1,5 @@
 # read_position.py
 
-import time
 from lab1_utils import load_calibration, setup_motors, move_to_pose
 import numpy as np
 

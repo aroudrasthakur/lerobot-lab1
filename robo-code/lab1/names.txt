@@ -1,0 +1,2 @@
+PORT_ID: COM3
+ROBOT_NAME: group_11

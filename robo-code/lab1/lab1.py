@@ -13,7 +13,8 @@ ROBOT_NAME = "group_11" #REPLACE WITH YOUR ROBOT NAME!
 calibration = load_calibration(ROBOT_NAME)
 bus = setup_motors(calibration, PORT_ID)
 
-# Disable motors so that you can move them freely
+# setup_motors() disables torque after connecting. Uncomment this only if you
+# need to repeat the disable command manually (for example, after enabling it).
 bus.disable_torque()
 
 # HELPERS
@@ -25,6 +26,18 @@ JOINT_NAMES = (
     "wrist_flex",
     "wrist_roll",
 )
+
+# Cartesian targets are in the robot base frame and meters.
+PLACE_XY_M = np.array([0.20, 0.00])
+APPROACH_OFFSET_M = 0.04
+LIFT_OFFSET_M = 0.08
+TRANSPORT_OFFSET_M = 0.10
+IK_POSITION_TOLERANCE_M = 0.005
+
+# Set these to verified usable limits and a known safe home pose before moving.
+# Calibration ranges are not the same as safe joint limits.
+JOINT_LIMITS_DEG = None
+HOME_JOINTS_DEG = None
 
 
 def dh_transform(theta, d, a, alpha):
@@ -184,26 +197,50 @@ def inverse_kinematics(target):
     raise NotImplementedError
 
 
-desired_position = {
+# Motion example: leave commented for read-only position checks. To move the
+# arm, first ensure it is clear/supported, then enable torque and uncomment this
+# block. The position dictionary is a commanded target, not a read operation.
+home_position = {
     'shoulder_pan': 0.0,   # degrees
     'shoulder_lift': 0.0,
-    'elbow_flex': -80.0,
+    'elbow_flex': 0.0,
     'wrist_flex': 0.0,
-    'wrist_roll': 200.0,
-    'gripper': 0.0           # 0-100 range
+    'wrist_roll': 0.0,
+    'gripper': 50.0           # 0-100 range
 }
+
+approach_position = {
+    'shoulder_pan': 0.0,   # degrees
+    'shoulder_lift': -30.0,
+    'elbow_flex': 60.0,
+    'wrist_flex': -30.0,
+    'wrist_roll': 0.0,
+    'gripper': 50.0           # 0-100 range
+}
+
 move_time = 5.0  # seconds to reach desired position
-hold_time = 2.0  # total time to hold at 
+hold_time = 2.0  # total time to hold at the target
 
+bus.enable_torque()
+move_to_pose(bus, home_position, move_time)
+time.sleep(hold_time)
+move_to_pose(bus, approach_position, move_time)
+time.sleep(hold_time)
+# #
+# For read-only/manual-position work, keep torque disabled and use this instead:
+readings = bus.sync_read("Present_Position")
 
-#use move_to_pose to move the robot to the desired position
-move_to_pose(bus, desired_position, move_time)
+q_rad = {
+    joint: np.deg2rad(readings[joint])
+    for joint in JOINT_NAMES
+}
 
-time.sleep(hold_time)                # let it settle before reading  
+p_fk, rotation_fk = forward_kinematics(q_rad)
 
-
-# Read the current joint positions from the robot
-current_position = bus.sync_read("Present_Position")
+print("Arm joints (degrees):", {
+    joint: readings[joint] for joint in JOINT_NAMES
+})
+print("Gripper reading (0-100):", readings["gripper"])
+print("FK tool position (meters):", p_fk)
 
 # Import you Forward kinematic and Inverse Kinematics to automate and to help in cube pick up and robot movement
-

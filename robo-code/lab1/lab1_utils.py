@@ -36,15 +36,18 @@ def setup_motors(calibration, PORT_ID):
             )
     bus.connect(True)
 
-    with bus.torque_disabled():
-        bus.configure_motors()
-        for motor in bus.motors:
-            bus.write("Operating_Mode", motor, OperatingMode.POSITION.value)
-            # Set P_Coefficient to lower value to avoid shakiness (Default is 32)
-            bus.write("P_Coefficient", motor, 16)
-            # Set I_Coefficient and D_Coefficient to default value 0 and 32
-            bus.write("I_Coefficient", motor, 0)
-            bus.write("D_Coefficient", motor, 32) 
+    # Keep torque off for read-only/manual-position work. Uncomment this block
+    # only when you need to configure motor settings; torque_disabled() turns
+    # torque back on automatically when its block exits.
+    # with bus.torque_disabled():
+    #     bus.configure_motors()
+    #     for motor in bus.motors:
+    #         bus.write("Operating_Mode", motor, OperatingMode.POSITION.value)
+    #         bus.write("P_Coefficient", motor, 16)
+    #         bus.write("I_Coefficient", motor, 0)
+    #         bus.write("D_Coefficient", motor, 32)
+
+    bus.disable_torque()
     return bus
 
 def move_to_pose(bus, desired_position, duration):

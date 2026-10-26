@@ -27,18 +27,20 @@ JOINT_NAMES = (
     "wrist_roll",
 )
 
-# Cartesian targets are in the robot base frame and meters.
+# Tune these from measured clearances and the table height before moving.
 PLACE_XY_M = np.array([0.20, 0.00])
 APPROACH_OFFSET_M = 0.04
 LIFT_OFFSET_M = 0.08
-TRANSPORT_OFFSET_M = 0.10
+TRANSPORT_CLEARANCE_M = 0.08
 IK_POSITION_TOLERANCE_M = 0.005
+ARM_WAYPOINT_SECONDS = 4.0
+GRIPPER_MOVE_SECONDS = 1.5
+GRIPPER_OPEN_PERCENT = 100.0
+GRIPPER_CLOSED_PERCENT = 30.0
+HOME_JOINTS_DEG = {joint: 0.0 for joint in JOINT_NAMES}
 
-# Set these to verified usable limits and a known safe home pose before moving.
-# Calibration ranges are not the same as safe joint limits.
-JOINT_LIMITS_DEG = None
-HOME_JOINTS_DEG = None
-
+# STS3215 encoder resolution used by LeRobot's DEGREES normalization.
+MOTOR_POSITION_RESOLUTION = 4096
 
 def dh_transform(theta, d, a, alpha):
     """
@@ -133,7 +135,7 @@ def forward_kinematics(q):
     raise NotImplementedError
 
 
-def inverse_kinematics(target):
+def inverse_kinematics(target, wrist_roll=0.0):
     #"""Return (q, reachable) for one top-down, elbow-up solution.
     #Parameters
     #----------
@@ -181,8 +183,8 @@ def inverse_kinematics(target):
 
     # 5. Choose wrist_flex so the tool x-axis points along -z_B.
     theta4 = np.pi / 2 - theta2 - theta3
-    # 6. Set wrist_roll = 0.0.
-    theta5 = 0.0
+    # Keep the requested wrist-roll orientation; position is independent of it.
+    theta5 = float(wrist_roll)
     
     q = {
         "shoulder_pan": float(theta1),
@@ -193,54 +195,240 @@ def inverse_kinematics(target):
     }
     return q, True
 
-    # ------------------------------------------------------------
     raise NotImplementedError
 
 
-# Motion example: leave commented for read-only position checks. To move the
-# arm, first ensure it is clear/supported, then enable torque and uncomment this
-# block. The position dictionary is a commanded target, not a read operation.
-home_position = {
-    'shoulder_pan': 0.0,   # degrees
-    'shoulder_lift': 0.0,
-    'elbow_flex': 0.0,
-    'wrist_flex': 0.0,
-    'wrist_roll': 0.0,
-    'gripper': 50.0           # 0-100 range
-}
+def calibrated_joint_ranges_deg(calibration):
+    """Convert calibrated encoder ranges to LeRobot's centered degree values."""
+    ranges_deg = {}
+    for joint in JOINT_NAMES:
+        joint_calibration = calibration[joint]
+        range_min = joint_calibration.range_min
+        range_max = joint_calibration.range_max
+        midpoint = (range_min + range_max) / 2
+        degrees_per_tick = 360 / (MOTOR_POSITION_RESOLUTION - 1)
+        ranges_deg[joint] = (
+            (range_min - midpoint) * degrees_per_tick,
+            (range_max - midpoint) * degrees_per_tick,
+        )
+    return ranges_deg
 
-approach_position = {
-    'shoulder_pan': 0.0,   # degrees
-    'shoulder_lift': -30.0,
-    'elbow_flex': 60.0,
-    'wrist_flex': -30.0,
-    'wrist_roll': 0.0,
-    'gripper': 50.0           # 0-100 range
-}
 
-move_time = 5.0  # seconds to reach desired position
-hold_time = 2.0  # total time to hold at the target
+# IK creates a candidate joint pose. FK checks that candidate against the
+# requested Cartesian point. Joint limits must be supplied before it is valid
+# for motion.
+def validate_ik(target_m, joint_limits_deg=None, wrist_roll_rad=0.0):
+    target = np.asarray(target_m, dtype=float)
+    if target.shape != (3,) or not np.all(np.isfinite(target)):
+        raise ValueError("IK target must be three finite base-frame coordinates in meters")
 
-bus.enable_torque()
-move_to_pose(bus, home_position, move_time)
-time.sleep(hold_time)
-move_to_pose(bus, approach_position, move_time)
-time.sleep(hold_time)
-# #
-# For read-only/manual-position work, keep torque disabled and use this instead:
-readings = bus.sync_read("Present_Position")
+    q_rad, reachable = inverse_kinematics(target, wrist_roll=wrist_roll_rad)
+    if not reachable or not all(np.isfinite(q_rad[joint]) for joint in JOINT_NAMES):
+        return {"valid": False, "reason": "unreachable target or non-finite IK solution"}
 
-q_rad = {
-    joint: np.deg2rad(readings[joint])
-    for joint in JOINT_NAMES
-}
+    predicted_m, _ = forward_kinematics(q_rad)
+    error_m = float(np.linalg.norm(predicted_m - target))
+    q_deg = {joint: float(np.degrees(q_rad[joint])) for joint in JOINT_NAMES}
+    if error_m > IK_POSITION_TOLERANCE_M:
+        return {
+            "valid": False,
+            "reason": f"FK verification error {error_m:.4f} m exceeds tolerance",
+            "q_deg": q_deg,
+            "predicted_m": predicted_m,
+            "error_m": error_m,
+        }
 
-p_fk, rotation_fk = forward_kinematics(q_rad)
+    if joint_limits_deg is None:
+        return {
+            "valid": False,
+            "reason": "IK/FK passed, but verified joint limits were not supplied",
+            "q_deg": q_deg,
+            "predicted_m": predicted_m,
+            "error_m": error_m,
+        }
 
-print("Arm joints (degrees):", {
-    joint: readings[joint] for joint in JOINT_NAMES
-})
-print("Gripper reading (0-100):", readings["gripper"])
-print("FK tool position (meters):", p_fk)
+    missing = set(JOINT_NAMES) - set(joint_limits_deg)
+    if missing:
+        raise ValueError(f"joint limits missing joints: {sorted(missing)}")
+    limits_ok = all(
+        np.isfinite(joint_limits_deg[joint][0])
+        and np.isfinite(joint_limits_deg[joint][1])
+        and joint_limits_deg[joint][0] <= q_deg[joint] <= joint_limits_deg[joint][1]
+        for joint in JOINT_NAMES
+    )
+    return {
+        "valid": limits_ok,
+        "reason": None if limits_ok else "one or more joints exceed verified limits",
+        "q_deg": q_deg,
+        "predicted_m": predicted_m,
+        "error_m": error_m,
+    }
 
-# Import you Forward kinematic and Inverse Kinematics to automate and to help in cube pick up and robot movement
+
+def plan_pick_and_place(p_cube_m, p_place_m, joint_limits_deg=None, wrist_roll_rad=0.0):
+    """Plan pickup, placement, retreat, and all-zero home poses."""
+    p_cube = np.asarray(p_cube_m, dtype=float)
+    p_place = np.asarray(p_place_m, dtype=float)
+    if p_cube.shape != (3,) or p_place.shape != (3,):
+        raise ValueError("cube and place positions must each contain x, y, z")
+    if not np.all(np.isfinite(p_cube)) or not np.all(np.isfinite(p_place)):
+        raise ValueError("cube and place positions must be finite")
+
+    z_axis = np.array([0.0, 0.0, 1.0])
+    targets = {
+        "APPROACH": p_cube + APPROACH_OFFSET_M * z_axis,
+        "GRASP": p_cube,
+        "LIFT": p_cube + LIFT_OFFSET_M * z_axis,
+        "TRANSPORT": p_place + TRANSPORT_CLEARANCE_M * z_axis,
+        "PLACE": p_place,
+        "RETREAT": p_place + LIFT_OFFSET_M * z_axis,
+    }
+    plan = {
+        name: {
+            "target_m": target,
+            **validate_ik(target, joint_limits_deg, wrist_roll_rad),
+        }
+        for name, target in targets.items()
+    }
+    home_rad = {
+        joint: np.deg2rad(HOME_JOINTS_DEG[joint])
+        for joint in JOINT_NAMES
+    }
+    home_position_m, _ = forward_kinematics(home_rad)
+    home_limits_ok = all(
+        joint_limits_deg[joint][0] <= HOME_JOINTS_DEG[joint] <= joint_limits_deg[joint][1]
+        for joint in JOINT_NAMES
+    )
+    plan["HOME"] = {
+        "target_m": home_position_m,
+        "q_deg": HOME_JOINTS_DEG.copy(),
+        "predicted_m": home_position_m,
+        "error_m": 0.0,
+        "valid": home_limits_ok,
+        "reason": None if home_limits_ok else "HOME pose exceeds calibrated joint ranges",
+    }
+    return plan
+
+
+def execute_pick_and_place(bus, waypoints, gripper_open, gripper_closed):
+    """Execute the sequence; retain torque only after successful return to HOME."""
+    if not all(result["valid"] for result in waypoints.values()):
+        raise RuntimeError("Refusing motion: one or more waypoints failed validation.")
+
+    completed = False
+    try:
+        print("\nEnabling motor torque.")
+        bus.enable_torque()
+
+        print("\nMoving to APPROACH before opening the gripper.")
+        move_to_pose(bus, waypoints["APPROACH"]["q_deg"], ARM_WAYPOINT_SECONDS)
+        print("\nOpening gripper above the box.")
+        move_to_pose(bus, {"gripper": gripper_open}, GRIPPER_MOVE_SECONDS)
+
+        print("\nMoving to GRASP.")
+        move_to_pose(bus, waypoints["GRASP"]["q_deg"], ARM_WAYPOINT_SECONDS)
+
+        print("\nClosing gripper.")
+        move_to_pose(bus, {"gripper": gripper_closed}, GRIPPER_MOVE_SECONDS)
+
+        for waypoint in ("LIFT", "TRANSPORT", "PLACE"):
+            print(f"\nMoving to {waypoint}.")
+            move_to_pose(bus, waypoints[waypoint]["q_deg"], ARM_WAYPOINT_SECONDS)
+
+        print("\nOpening gripper to release the box.")
+        move_to_pose(bus, {"gripper": gripper_open}, GRIPPER_MOVE_SECONDS)
+
+        print("\nMoving to RETREAT.")
+        move_to_pose(bus, waypoints["RETREAT"]["q_deg"], ARM_WAYPOINT_SECONDS)
+
+        print("\nMoving to HOME (all arm joints at 0 degrees).")
+        move_to_pose(bus, waypoints["HOME"]["q_deg"], ARM_WAYPOINT_SECONDS)
+        completed = True
+    finally:
+        if bus.is_connected:
+            if completed:
+                print(
+                    "\nPick-and-place complete at HOME. Disconnecting while "
+                    "leaving motor torque enabled as requested."
+                )
+                bus.disconnect(disable_torque=False)
+            else:
+                print("\nSequence did not complete; disabling torque and disconnecting.")
+                bus.disconnect(disable_torque=True)
+
+
+def run_pick_and_place():
+    try:
+        input(
+            "\nTorque is disabled. Support the arm and manually place the "
+            "gripper reference point at the box pickup point. "
+            "Make sure the gripper is not holding the box; the sequence moves "
+            "to APPROACH before opening it. Press Enter when aligned, or Ctrl+C to cancel."
+        )
+
+        readings = bus.sync_read("Present_Position")
+        q_current_rad = {
+            joint: np.deg2rad(readings[joint])
+            for joint in JOINT_NAMES
+        }
+        p_cube, _ = forward_kinematics(q_current_rad)
+        print("\nArm joints (degrees):", {joint: readings[joint] for joint in JOINT_NAMES})
+        print("Current gripper reading (0-100):", readings["gripper"])
+        print("Localized cube pickup point (m):", p_cube)
+
+        place_z_m = float(p_cube[2])
+        gripper_open = GRIPPER_OPEN_PERCENT
+        gripper_closed = GRIPPER_CLOSED_PERCENT
+        print(
+            f"Using gripper open={gripper_open:.0f}%, "
+            f"grasp/close={gripper_closed:.0f}%."
+        )
+        print(f"Using placement tool-center Z={place_z_m:.4f} m (pickup height).")
+
+        joint_limits_deg = calibrated_joint_ranges_deg(calibration)
+        print("Calibrated arm ranges (degrees):", joint_limits_deg)
+        p_place = np.array([PLACE_XY_M[0], PLACE_XY_M[1], place_z_m])
+        wrist_roll_rad = q_current_rad["wrist_roll"]
+        print(f"Keeping taught wrist-roll angle at {np.degrees(wrist_roll_rad):.2f} degrees.")
+        waypoints = plan_pick_and_place(
+            p_cube,
+            p_place,
+            joint_limits_deg,
+            wrist_roll_rad=wrist_roll_rad,
+        )
+
+        for name, result in waypoints.items():
+            print(f"\n{name} target (m):", result["target_m"])
+            if "q_deg" not in result:
+                print("  Rejected:", result["reason"])
+                continue
+            print("  IK joints (degrees):", result["q_deg"])
+            print("  FK result (m):", result["predicted_m"])
+            print(f"  IK/FK position error: {result['error_m']:.6f} m")
+            print("  Within calibrated ranges:", result["valid"], result["reason"] or "")
+
+        if not all(result["valid"] for result in waypoints.values()):
+            raise RuntimeError("Motion canceled because at least one waypoint failed validation.")
+
+        input(
+            "\nWaypoint checks passed. They do not prove the joint-space paths are "
+            "collision-free. Verify the table, robot, box, and cables are clear, "
+            "the fixed gripper values (open 100%, close 30%) and same-height "
+            "placement assumption are appropriate, and the emergency "
+            "stop/power disconnect is reachable. Do not proceed if any motor "
+            "has a communication or torque error. Press Enter to enable torque "
+            "and start the pick-and-place, or Ctrl+C to cancel."
+        )
+
+        execute_pick_and_place(bus, waypoints, gripper_open, gripper_closed)
+        print("\nPick-and-place sequence completed.")
+    except KeyboardInterrupt:
+        print("\nCanceled by user; no further motion will be commanded.")
+        if bus.is_connected:
+            bus.disconnect(disable_torque=True)
+    finally:
+        if bus.is_connected:
+            bus.disconnect(disable_torque=True)
+
+
+run_pick_and_place()

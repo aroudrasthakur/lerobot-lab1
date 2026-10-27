@@ -23,7 +23,7 @@ JOINT_NAMES = (
 
 # Tune these from measured clearances and the table height before moving.
 PLACE_XY_M = np.array([0.20, 0.00])
-APPROACH_OFFSET_M = 0.04
+APPROACH_OFFSET_M = 0.08
 LIFT_OFFSET_M = 0.08
 TRANSPORT_CLEARANCE_M = 0.08
 MIN_CLEARANCE_M = 0.03
@@ -285,7 +285,7 @@ def plan_pick_and_place(p_cube_m, p_place_m, joint_limits_deg=None, wrist_roll_r
         return fixed(base + offset_m * z_axis)
 
     plan = {
-        "APPROACH": fixed(p_cube + APPROACH_OFFSET_M * z_axis),
+        "APPROACH": clearance(p_cube, APPROACH_OFFSET_M),
         "GRASP": fixed(p_cube),
         "LIFT": clearance(p_cube, LIFT_OFFSET_M),
         "TRANSPORT": clearance(p_place, TRANSPORT_CLEARANCE_M),

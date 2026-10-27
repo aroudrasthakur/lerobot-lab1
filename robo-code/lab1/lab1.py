@@ -219,10 +219,6 @@ def joint_limits_ok(q_deg, joint_limits_deg):
         for joint in JOINT_NAMES
     )
 
-
-# IK creates a candidate joint pose. FK checks that candidate against the
-# requested Cartesian point. Joint limits must be supplied before it is valid
-# for motion.
 def validate_ik(target_m, joint_limits_deg=None, wrist_roll_rad=0.0):
     target = np.asarray(target_m, dtype=float)
     if target.shape != (3,) or not np.all(np.isfinite(target)):

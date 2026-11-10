@@ -362,12 +362,6 @@ def plan_transport_xy(
 
     start = np.asarray(start_xy, dtype=float)
     goal = np.asarray(goal_xy, dtype=float)
-    print(f"\nObstacles grown by {OBSTACLE_BUFFER_M:.3f} m buffer.")
-    print(
-        "Obstacles (user xy):",
-        [((-ymax, xmin), (-ymin, xmax)) for (xmin, ymin), (xmax, ymax) in inflated],
-    )
-    print("Joint-limit workspace (deg):", joint_limits_deg)
 
     if point_collides(start, inflated):
         raise RuntimeError("Start is in collision after object-radius inflation.")

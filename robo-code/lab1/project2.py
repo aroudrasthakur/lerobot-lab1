@@ -145,33 +145,6 @@ def inverse_kinematics(target, wrist_roll=0.0):
     return q, True
 
 
-def calibrated_joint_ranges_deg(calibration, margin_deg=JOINT_LIMIT_MARGIN_DEG):
-    ranges_deg = {}
-    for joint in JOINT_NAMES:
-        joint_calibration = calibration[joint]
-        range_min = joint_calibration.range_min
-        range_max = joint_calibration.range_max
-        midpoint = (range_min + range_max) / 2
-        degrees_per_tick = 360 / (MOTOR_POSITION_RESOLUTION - 1)
-        ranges_deg[joint] = (
-            (range_min - midpoint) * degrees_per_tick + margin_deg,
-            (range_max - midpoint) * degrees_per_tick - margin_deg,
-        )
-    return ranges_deg
-
-
-def joint_limits_ok(q_deg, joint_limits_deg):
-    missing = set(JOINT_NAMES) - set(joint_limits_deg)
-    if missing:
-        raise ValueError(f"joint limits missing joints: {sorted(missing)}")
-    return all(
-        np.isfinite(joint_limits_deg[joint][0])
-        and np.isfinite(joint_limits_deg[joint][1])
-        and joint_limits_deg[joint][0] <= q_deg[joint] <= joint_limits_deg[joint][1]
-        for joint in JOINT_NAMES
-    )
-
-
 def validate_ik(target_m, joint_limits_deg=None, wrist_roll_rad=0.0):
     target = np.asarray(target_m, dtype=float)
     if target.shape != (3,) or not np.all(np.isfinite(target)):
@@ -202,7 +175,15 @@ def validate_ik(target_m, joint_limits_deg=None, wrist_roll_rad=0.0):
             "error_m": error_m,
         }
 
-    limits_ok = joint_limits_ok(q_deg, joint_limits_deg)
+    missing = set(JOINT_NAMES) - set(joint_limits_deg)
+    if missing:
+        raise ValueError(f"joint limits missing joints: {sorted(missing)}")
+    limits_ok = all(
+        np.isfinite(joint_limits_deg[joint][0])
+        and np.isfinite(joint_limits_deg[joint][1])
+        and joint_limits_deg[joint][0] <= q_deg[joint] <= joint_limits_deg[joint][1]
+        for joint in JOINT_NAMES
+    )
     return {
         "valid": limits_ok,
         "reason": None if limits_ok else "one or more joints exceed verified limits",
@@ -212,21 +193,9 @@ def validate_ik(target_m, joint_limits_deg=None, wrist_roll_rad=0.0):
     }
 
 
-def inflate_rect(rect, radius):
-    (xmin, ymin), (xmax, ymax) = rect
-    return (xmin - radius, ymin - radius), (xmax + radius, ymax + radius)
-
-
-def point_in_rect(p, rect, strict=False):
-    (xmin, ymin), (xmax, ymax) = rect
-    x, y = p
-    if strict:
-        return xmin < x < xmax and ymin < y < ymax
-    return xmin <= x <= xmax and ymin <= y <= ymax
-
-
 def point_collides(p, inflated):
-    return any(point_in_rect(p, obs, strict=True) for obs in inflated)
+    x, y = p
+    return any(xmin < x < xmax and ymin < y < ymax for (xmin, ymin), (xmax, ymax) in inflated)
 
 
 def iter_segment_points(a, b, step):
@@ -238,15 +207,7 @@ def iter_segment_points(a, b, step):
         yield a + (b - a) * (i / n)
 
 
-def segment_collides(a, b, inflated, step=COLLISION_SAMPLE_M):
-    return any(point_collides(p, inflated) for p in iter_segment_points(a, b, step))
-
-
 _IK_CACHE = {}
-
-
-def clear_ik_cache():
-    _IK_CACHE.clear()
 
 
 def xy_reachable(xy, z, joint_limits_deg, wrist_roll_rad):
@@ -272,16 +233,6 @@ def vertex_ok(xy, z, inflated, joint_limits_deg, wrist_roll_rad):
     return ok
 
 
-def edge_ok(a, b, z, inflated, joint_limits_deg, wrist_roll_rad):
-    if segment_collides(a, b, inflated):
-        return False
-    for p in iter_segment_points(a, b, IK_SAMPLE_M):
-        ok, _ = xy_reachable(p, z, joint_limits_deg, wrist_roll_rad)
-        if not ok:
-            return False
-    return True
-
-
 def unique_points(points):
     seen = {}
     for p in points:
@@ -290,49 +241,35 @@ def unique_points(points):
     return list(seen.values())
 
 
-def obstacle_corners(rect):
-    (xmin, ymin), (xmax, ymax) = rect
-    return [
-        np.array([xmin, ymin], dtype=float),
-        np.array([xmax, ymin], dtype=float),
-        np.array([xmax, ymax], dtype=float),
-        np.array([xmin, ymax], dtype=float),
-    ]
-
-
-def outward_normal(corner, rect):
-    (xmin, ymin), (xmax, ymax) = rect
-    dx = -1.0 if abs(corner[0] - xmin) <= abs(corner[0] - xmax) else 1.0
-    dy = -1.0 if abs(corner[1] - ymin) <= abs(corner[1] - ymax) else 1.0
-    normal = np.array([dx, dy], dtype=float)
-    return normal / np.linalg.norm(normal)
-
-
-def reachable_near(point, z, inflated, joint_limits_deg, wrist_roll_rad, directions):
-    origin = np.asarray(point, dtype=float)
-    for dist in np.linspace(0.0, CORNER_NUDGE_M, 9):
-        for direction in directions:
-            vector = np.asarray(direction, dtype=float)
-            norm = np.linalg.norm(vector)
-            if norm < 1e-9:
-                continue
-            candidate = origin if dist == 0.0 else origin + dist * vector / norm
-            if vertex_ok(candidate, z, inflated, joint_limits_deg, wrist_roll_rad):
-                return candidate
-    return None
-
-
 def inflated_guide_points(start, goal, inflated, z, joint_limits_deg, wrist_roll_rad):
+    def reachable_near(point, directions):
+        origin = np.asarray(point, dtype=float)
+        for dist in np.linspace(0.0, CORNER_NUDGE_M, 9):
+            for direction in directions:
+                vector = np.asarray(direction, dtype=float)
+                norm = np.linalg.norm(vector)
+                if norm < 1e-9:
+                    continue
+                candidate = origin if dist == 0.0 else origin + dist * vector / norm
+                if vertex_ok(candidate, z, inflated, joint_limits_deg, wrist_roll_rad):
+                    return candidate
+        return None
+
     points = []
     for obs in inflated:
-        for corner in obstacle_corners(obs):
-            outward = outward_normal(corner, obs)
+        (xmin, ymin), (xmax, ymax) = obs
+        for corner in (
+            np.array([xmin, ymin], dtype=float),
+            np.array([xmax, ymin], dtype=float),
+            np.array([xmax, ymax], dtype=float),
+            np.array([xmin, ymax], dtype=float),
+        ):
+            dx = -1.0 if abs(corner[0] - xmin) <= abs(corner[0] - xmax) else 1.0
+            dy = -1.0 if abs(corner[1] - ymin) <= abs(corner[1] - ymax) else 1.0
+            outward = np.array([dx, dy], dtype=float)
+            outward = outward / np.linalg.norm(outward)
             recovered = reachable_near(
                 corner,
-                z,
-                inflated,
-                joint_limits_deg,
-                wrist_roll_rad,
                 (outward, (outward[0], 0.0), (0.0, outward[1]), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)),
             )
             if recovered is not None:
@@ -348,10 +285,6 @@ def inflated_guide_points(start, goal, inflated, z, joint_limits_deg, wrist_roll
             for sign in (-1.0, 1.0):
                 recovered = reachable_near(
                     mid,
-                    z,
-                    inflated,
-                    joint_limits_deg,
-                    wrist_roll_rad,
                     (sign * normal, sign * (normal + 0.5 * tangent)),
                 )
                 if recovered is not None:
@@ -359,7 +292,28 @@ def inflated_guide_points(start, goal, inflated, z, joint_limits_deg, wrist_roll
     return points
 
 
-def dijkstra(nodes, adj, start_idx, goal_idx):
+def shortest_path(nodes, z, inflated, joint_limits_deg, wrist_roll_rad, start, goal, max_radius=None):
+    adj = [[] for _ in nodes]
+    n_edges = 0
+    for i in range(len(nodes)):
+        for j in range(i + 1, len(nodes)):
+            w = float(np.linalg.norm(nodes[j] - nodes[i]))
+            if max_radius is not None and w > max_radius:
+                continue
+            a, b = nodes[i], nodes[j]
+            if any(point_collides(p, inflated) for p in iter_segment_points(a, b, COLLISION_SAMPLE_M)):
+                continue
+            if any(
+                not xy_reachable(p, z, joint_limits_deg, wrist_roll_rad)[0]
+                for p in iter_segment_points(a, b, IK_SAMPLE_M)
+            ):
+                continue
+            adj[i].append((j, w))
+            adj[j].append((i, w))
+            n_edges += 1
+
+    start_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - start))
+    goal_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - goal))
     dist = [np.inf] * len(nodes)
     prev = [-1] * len(nodes)
     dist[start_idx] = 0.0
@@ -377,92 +331,14 @@ def dijkstra(nodes, adj, start_idx, goal_idx):
                 prev[j] = i
                 heapq.heappush(heap, (new_cost, j))
     if not np.isfinite(dist[goal_idx]):
-        return None
+        return None, n_edges
     path = []
     i = goal_idx
     while i >= 0:
         path.append(nodes[i])
         i = prev[i]
     path.reverse()
-    return path
-
-
-def connect_roadmap(nodes, z, inflated, joint_limits_deg, wrist_roll_rad, max_radius=None):
-    adj = [[] for _ in nodes]
-    n_edges = 0
-    for i in range(len(nodes)):
-        for j in range(i + 1, len(nodes)):
-            w = float(np.linalg.norm(nodes[j] - nodes[i]))
-            if max_radius is not None and w > max_radius:
-                continue
-            if edge_ok(nodes[i], nodes[j], z, inflated, joint_limits_deg, wrist_roll_rad):
-                adj[i].append((j, w))
-                adj[j].append((i, w))
-                n_edges += 1
-    return adj, n_edges
-
-
-def visibility_graph_path(start, goal, z, inflated, joint_limits_deg, wrist_roll_rad):
-    guides = inflated_guide_points(start, goal, inflated, z, joint_limits_deg, wrist_roll_rad)
-    nodes = unique_points([start, goal] + guides)
-    nodes = [p for p in nodes if vertex_ok(p, z, inflated, joint_limits_deg, wrist_roll_rad)]
-    if len(nodes) < 2:
-        return None, 0, 0
-    start_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - start))
-    goal_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - goal))
-    if np.linalg.norm(nodes[start_idx] - start) > 1e-6 or np.linalg.norm(nodes[goal_idx] - goal) > 1e-6:
-        return None, len(nodes), 0
-    adj, n_edges = connect_roadmap(nodes, z, inflated, joint_limits_deg, wrist_roll_rad)
-    return dijkstra(nodes, adj, start_idx, goal_idx), len(nodes), n_edges
-
-
-def sampling_bounds(start, goal, inflated, pad=0.06):
-    pts = [np.asarray(start, dtype=float), np.asarray(goal, dtype=float)]
-    for obs in inflated:
-        pts.extend(obstacle_corners(obs))
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    return (min(xs) - pad, min(ys) - pad), (max(xs) + pad, max(ys) + pad)
-
-
-def prm_path(start, goal, z, inflated, joint_limits_deg, wrist_roll_rad):
-    (xmin, ymin), (xmax, ymax) = sampling_bounds(start, goal, inflated)
-    rng = np.random.default_rng(7)
-    samples = [np.asarray(start, dtype=float), np.asarray(goal, dtype=float)]
-    samples.extend(inflated_guide_points(start, goal, inflated, z, joint_limits_deg, wrist_roll_rad))
-    tries = 0
-    print("PRM: sampling reachable points...")
-    while len(samples) < PRM_SAMPLES + 2 and tries < PRM_SAMPLES * 20:
-        tries += 1
-        p = np.array([rng.uniform(xmin, xmax), rng.uniform(ymin, ymax)])
-        if vertex_ok(p, z, inflated, joint_limits_deg, wrist_roll_rad):
-            samples.append(p)
-    nodes = unique_points(samples)
-    print(f"PRM: connecting {len(nodes)} nodes...")
-    start_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - start))
-    goal_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - goal))
-    adj, n_edges = connect_roadmap(
-        nodes,
-        z,
-        inflated,
-        joint_limits_deg,
-        wrist_roll_rad,
-        max_radius=PRM_CONNECTION_RADIUS_M,
-    )
-    return dijkstra(nodes, adj, start_idx, goal_idx), len(nodes), n_edges
-
-
-def densify_path(path_xy, step=PATH_STEP_M):
-    if not path_xy:
-        return []
-    dense = [np.asarray(path_xy[0], dtype=float)]
-    for a, b in zip(path_xy, path_xy[1:]):
-        a = np.asarray(a, dtype=float)
-        b = np.asarray(b, dtype=float)
-        for p in iter_segment_points(a, b, step):
-            if np.linalg.norm(p - dense[-1]) > 1e-6:
-                dense.append(p)
-    return dense
+    return path, n_edges
 
 
 def plan_transport_xy(
@@ -478,8 +354,11 @@ def plan_transport_xy(
     if len(obstacles) > MAX_OBSTACLES:
         raise ValueError(f"at most {MAX_OBSTACLES} obstacles are supported")
 
-    clear_ik_cache()
-    inflated = [inflate_rect(obs, OBSTACLE_BUFFER_M) for obs in obstacles]
+    _IK_CACHE.clear()
+    inflated = [
+        ((xmin - OBSTACLE_BUFFER_M, ymin - OBSTACLE_BUFFER_M), (xmax + OBSTACLE_BUFFER_M, ymax + OBSTACLE_BUFFER_M))
+        for (xmin, ymin), (xmax, ymax) in obstacles
+    ]
 
     start = np.asarray(start_xy, dtype=float)
     goal = np.asarray(goal_xy, dtype=float)
@@ -501,20 +380,70 @@ def plan_transport_xy(
     if not goal_ok:
         raise RuntimeError(f"Goal is not IK-reachable at transport height: {goal_ik['reason']}")
 
-    path, n_nodes, n_edges = visibility_graph_path(
-        start, goal, z, inflated, joint_limits_deg, wrist_roll_rad
-    )
+    guides = inflated_guide_points(start, goal, inflated, z, joint_limits_deg, wrist_roll_rad)
+    nodes = [p for p in unique_points([start, goal] + guides) if vertex_ok(p, z, inflated, joint_limits_deg, wrist_roll_rad)]
+    path, n_nodes, n_edges = None, 0, 0
     method = "visibility graph"
+    if len(nodes) >= 2:
+        start_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - start))
+        goal_idx = min(range(len(nodes)), key=lambda i: np.linalg.norm(nodes[i] - goal))
+        if np.linalg.norm(nodes[start_idx] - start) <= 1e-6 and np.linalg.norm(nodes[goal_idx] - goal) <= 1e-6:
+            path, n_edges = shortest_path(
+                nodes, z, inflated, joint_limits_deg, wrist_roll_rad, start, goal
+            )
+            n_nodes = len(nodes)
+
     if path is None:
         print("Visibility graph found no path; falling back to PRM.")
-        path, n_nodes, n_edges = prm_path(
-            start, goal, z, inflated, joint_limits_deg, wrist_roll_rad
-        )
         method = "PRM"
+        pad = 0.06
+        pts = [np.asarray(start, dtype=float), np.asarray(goal, dtype=float)]
+        for (xmin, ymin), (xmax, ymax) in inflated:
+            pts.extend((
+                np.array([xmin, ymin], dtype=float),
+                np.array([xmax, ymin], dtype=float),
+                np.array([xmax, ymax], dtype=float),
+                np.array([xmin, ymax], dtype=float),
+            ))
+        xmin = min(p[0] for p in pts) - pad
+        ymin = min(p[1] for p in pts) - pad
+        xmax = max(p[0] for p in pts) + pad
+        ymax = max(p[1] for p in pts) + pad
+        rng = np.random.default_rng(7)
+        samples = [np.asarray(start, dtype=float), np.asarray(goal, dtype=float)]
+        samples.extend(guides)
+        tries = 0
+        print("PRM: sampling reachable points...")
+        while len(samples) < PRM_SAMPLES + 2 and tries < PRM_SAMPLES * 20:
+            tries += 1
+            p = np.array([rng.uniform(xmin, xmax), rng.uniform(ymin, ymax)])
+            if vertex_ok(p, z, inflated, joint_limits_deg, wrist_roll_rad):
+                samples.append(p)
+        nodes = unique_points(samples)
+        print(f"PRM: connecting {len(nodes)} nodes...")
+        path, n_edges = shortest_path(
+            nodes,
+            z,
+            inflated,
+            joint_limits_deg,
+            wrist_roll_rad,
+            start,
+            goal,
+            max_radius=PRM_CONNECTION_RADIUS_M,
+        )
+        n_nodes = len(nodes)
+
     if path is None:
         raise RuntimeError("No collision-free reachable transport path.")
 
-    dense = densify_path(path)
+    dense = [np.asarray(path[0], dtype=float)]
+    for a, b in zip(path, path[1:]):
+        a = np.asarray(a, dtype=float)
+        b = np.asarray(b, dtype=float)
+        for p in iter_segment_points(a, b, PATH_STEP_M):
+            if np.linalg.norm(p - dense[-1]) > 1e-6:
+                dense.append(p)
+
     print(f"Planner: {method}")
     print(f"Roadmap: {n_nodes} vertices, {n_edges} edges")
     print("Path vertices (m, +Y forward, +X right):")
@@ -541,31 +470,26 @@ def plan_pick_and_place(
 
     z_axis = np.array([0.0, 0.0, 1.0])
 
-    def fixed(target):
-        return {"target_m": np.asarray(target, dtype=float), **validate_ik(target, joint_limits_deg, wrist_roll_rad)}
+    def pose_at(target):
+        target = np.asarray(target, dtype=float)
+        return {"target_m": target, **validate_ik(target, joint_limits_deg, wrist_roll_rad)}
 
     def clearance(base, offset_m):
         for offset in np.arange(offset_m, MIN_CLEARANCE_M - 1e-9, -CLEARANCE_STEP_M):
-            result = fixed(base + offset * z_axis)
+            result = pose_at(base + offset * z_axis)
             if result["valid"]:
                 return result
-        return fixed(base + offset_m * z_axis)
+        return pose_at(base + offset_m * z_axis)
 
-    transport = []
-    for xy in transport_xy:
-        target = np.array([xy[0], xy[1], transport_height], dtype=float)
-        transport.append(fixed(target))
-
-    plan = {
+    return {
         "APPROACH": clearance(p_cube, APPROACH_OFFSET_M),
-        "GRASP": fixed(p_cube),
-        "LIFT": fixed(np.array([p_cube[0], p_cube[1], transport_height])),
-        "TRANSPORT": transport,
-        "PLACE": fixed(p_place),
+        "GRASP": pose_at(p_cube),
+        "LIFT": pose_at(np.array([p_cube[0], p_cube[1], transport_height])),
+        "TRANSPORT": [pose_at([xy[0], xy[1], transport_height]) for xy in transport_xy],
+        "PLACE": pose_at(p_place),
         "RETREAT": clearance(p_place, LIFT_OFFSET_M),
-        "HOME": fixed(HOME_M),
+        "HOME": pose_at(HOME_M),
     }
-    return plan
 
 
 def move(bus, pose, seconds):
@@ -578,10 +502,6 @@ def move(bus, pose, seconds):
                 raise
             print(f"\nBus error, retrying move: {exc}")
     bus.sync_write("Goal_Position", pose, num_retry=BUS_RETRIES)
-
-
-def move_seconds_for(distance_m):
-    return max(MIN_TRANSPORT_SECONDS, float(distance_m) / TRANSPORT_SPEED_MPS)
 
 
 def move_gripper(bus, target_raw, seconds):
@@ -602,26 +522,6 @@ def disconnect(bus, disable_torque=True):
     except ConnectionError as exc:
         print(f"\nTorque-off failed: {exc}\nSupport the arm and cut power.")
         bus.disconnect(disable_torque=False)
-
-
-def hold_then_release(bus):
-    try:
-        bus.sync_write("Goal_Position", bus.sync_read("Present_Position", num_retry=BUS_RETRIES))
-        input("\nHolding pose. Support the arm, then press Enter to disable torque.")
-    except (Exception, KeyboardInterrupt):
-        pass
-    disconnect(bus)
-
-
-def print_waypoint(name, result):
-    t = result["target_m"]
-    print(f"\n{name} target (m):", np.array([-t[1], t[0], t[2]]))
-    if "q_deg" not in result:
-        print("  Rejected:", result["reason"])
-        return
-    print("  IK (deg):", result["q_deg"])
-    print(f"  FK error: {result['error_m']:.6f} m")
-    print("  Valid:", result["valid"], result["reason"] or "")
 
 
 def execute_pick_and_place(bus, waypoints, gripper_open, gripper_closed):
@@ -660,13 +560,15 @@ def execute_pick_and_place(bus, waypoints, gripper_open, gripper_closed):
                     target = pose["target_m"]
                     distance = 0.0 if last_xyz is None else float(np.linalg.norm(target - last_xyz))
                     print(f"\nTRANSPORT {i + 1}/{len(waypoints['TRANSPORT'])} {np.array([-target[1], target[0], target[2]])}")
-                    move(bus, pose["q_deg"], move_seconds_for(distance))
+                    move(bus, pose["q_deg"], max(MIN_TRANSPORT_SECONDS, distance / TRANSPORT_SPEED_MPS))
                     last_xyz = target
             elif name:
                 print(f"\n{name}")
                 target = waypoints[name]["target_m"]
                 distance = 0.0 if last_xyz is None else float(np.linalg.norm(target - last_xyz))
-                seconds = ARM_WAYPOINT_SECONDS if name in ("GRASP", "PLACE", "HOME") else move_seconds_for(distance)
+                seconds = ARM_WAYPOINT_SECONDS if name in ("GRASP", "PLACE", "HOME") else max(
+                    MIN_TRANSPORT_SECONDS, distance / TRANSPORT_SPEED_MPS
+                )
                 move(bus, waypoints[name]["q_deg"], seconds)
                 last_xyz = target
             else:
@@ -677,15 +579,12 @@ def execute_pick_and_place(bus, waypoints, gripper_open, gripper_closed):
         if completed:
             disconnect(bus, disable_torque=False)
         elif bus.is_connected:
-            hold_then_release(bus)
-
-
-def read_taught_pose(bus):
-    readings = bus.sync_read("Present_Position", num_retry=BUS_RETRIES)
-    q_current_rad = {joint: np.deg2rad(readings[joint]) for joint in JOINT_NAMES}
-    p, _ = forward_kinematics(q_current_rad)
-    gripper_raw = bus.sync_read("Present_Position", "gripper", normalize=False, num_retry=BUS_RETRIES)["gripper"]
-    return p, q_current_rad, gripper_raw
+            try:
+                bus.sync_write("Goal_Position", bus.sync_read("Present_Position", num_retry=BUS_RETRIES))
+                input("\nHolding pose. Support the arm, then press Enter to disable torque.")
+            except (Exception, KeyboardInterrupt):
+                pass
+            disconnect(bus)
 
 
 def prompt_demo_config():
@@ -719,7 +618,10 @@ def prompt_demo_config():
 
 
 def plan_mission(bus, calibration, config):
-    p_taught, q_current_rad, gripper_raw = read_taught_pose(bus)
+    readings = bus.sync_read("Present_Position", num_retry=BUS_RETRIES)
+    q_current_rad = {joint: np.deg2rad(readings[joint]) for joint in JOINT_NAMES}
+    p_taught, _ = forward_kinematics(q_current_rad)
+    gripper_raw = bus.sync_read("Present_Position", "gripper", normalize=False, num_retry=BUS_RETRIES)["gripper"]
     print("Current pose (m):", np.array([-p_taught[1], p_taught[0], p_taught[2]]))
     print("Gripper raw:", gripper_raw)
     x, y = config["object_start"]
@@ -729,15 +631,21 @@ def plan_mission(bus, calibration, config):
 
     gx, gy = config["goal"]
     goal_xy = np.array([gy, -gx], dtype=float)
-    obstacles = []
-    for (xmin, ymin), (xmax, ymax) in config["obstacles"]:
-        obstacles.append(((ymin, -xmax), (ymax, -xmin)))
+    obstacles = [((ymin, -xmax), (ymax, -xmin)) for (xmin, ymin), (xmax, ymax) in config["obstacles"]]
     p_cube = np.array([start_xy[0], start_xy[1], object_z], dtype=float)
     p_place = np.array([goal_xy[0], goal_xy[1], object_z], dtype=float)
     print("Cube (m):", np.array([-p_cube[1], p_cube[0], p_cube[2]]))
     print("Place (m):", np.array([-p_place[1], p_place[0], p_place[2]]))
 
-    joint_limits_deg = calibrated_joint_ranges_deg(calibration)
+    joint_limits_deg = {}
+    degrees_per_tick = 360 / (MOTOR_POSITION_RESOLUTION - 1)
+    for joint in JOINT_NAMES:
+        joint_calibration = calibration[joint]
+        midpoint = (joint_calibration.range_min + joint_calibration.range_max) / 2
+        joint_limits_deg[joint] = (
+            (joint_calibration.range_min - midpoint) * degrees_per_tick + JOINT_LIMIT_MARGIN_DEG,
+            (joint_calibration.range_max - midpoint) * degrees_per_tick - JOINT_LIMIT_MARGIN_DEG,
+        )
     print("Calibrated joint workspace (deg):")
     for joint, (lo, hi) in joint_limits_deg.items():
         print(f"  {joint}: [{lo:.1f}, {hi:.1f}]")
@@ -765,33 +673,24 @@ def plan_mission(bus, calibration, config):
     )
 
     for name, result in waypoints.items():
+        labeled = [(f"TRANSPORT[{i}]", pose) for i, pose in enumerate(result)] if name == "TRANSPORT" else [(name, result)]
         if name == "TRANSPORT":
             print(f"\nTRANSPORT via {method}: {len(result)} waypoints")
-            for i, pose in enumerate(result):
-                print_waypoint(f"TRANSPORT[{i}]", pose)
-            continue
-        print_waypoint(name, result)
+        for label, pose in labeled:
+            t = pose["target_m"]
+            print(f"\n{label} target (m):", np.array([-t[1], t[0], t[2]]))
+            if "q_deg" not in pose:
+                print("  Rejected:", pose["reason"])
+                continue
+            print("  IK (deg):", pose["q_deg"])
+            print(f"  FK error: {pose['error_m']:.6f} m")
+            print("  Valid:", pose["valid"], pose["reason"] or "")
 
     named_valid = all(result["valid"] for k, result in waypoints.items() if k != "TRANSPORT")
     transport_valid = bool(waypoints["TRANSPORT"]) and all(result["valid"] for result in waypoints["TRANSPORT"])
     if not named_valid or not transport_valid:
         raise RuntimeError("At least one waypoint failed validation.")
     return waypoints
-
-
-def run_pick_and_place(bus, calibration, config):
-    while True:
-        try:
-            waypoints = plan_mission(bus, calibration, config)
-            break
-        except RuntimeError as exc:
-            print(f"\nPlanning failed: {exc}")
-            print("Re-enter the test configuration.")
-            config = prompt_demo_config()
-
-    input("\nWorkspace clear? Press Enter to start, or Ctrl+C to cancel.")
-    execute_pick_and_place(bus, waypoints, GRIPPER_OPEN_RAW, GRIPPER_CLOSED_RAW)
-    print("\nDone.")
 
 
 def main():
@@ -801,7 +700,17 @@ def main():
     try:
         config = prompt_demo_config()
         bus = setup_motors(calibration, PORT_ID)
-        run_pick_and_place(bus, calibration, config)
+        while True:
+            try:
+                waypoints = plan_mission(bus, calibration, config)
+                break
+            except RuntimeError as exc:
+                print(f"\nPlanning failed: {exc}")
+                print("Re-enter the test configuration.")
+                config = prompt_demo_config()
+        input("\nWorkspace clear? Press Enter to start, or Ctrl+C to cancel.")
+        execute_pick_and_place(bus, waypoints, GRIPPER_OPEN_RAW, GRIPPER_CLOSED_RAW)
+        print("\nDone.")
     except KeyboardInterrupt:
         print("\nCanceled.")
     finally:

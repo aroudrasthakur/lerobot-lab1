@@ -21,8 +21,9 @@ JOINT_NAMES = (
     "wrist_roll",
 )
 
-# Tune these from measured clearances and the table height before moving.
-PLACE_XY_M = np.array([0.20, 0.00])
+# Printed/typed XY: +Y forward, +X right when standing behind the robot.
+# FK/IK stay in the robot base frame (+X forward).
+PLACE_XY_M = np.array([0.00, 0.20])
 APPROACH_OFFSET_M = 0.08
 LIFT_OFFSET_M = 0.08
 TRANSPORT_CLEARANCE_M = 0.08
@@ -383,11 +384,11 @@ def run_pick_and_place(bus, calibration):
     readings = bus.sync_read("Present_Position", num_retry=BUS_RETRIES)
     q_current_rad = {joint: np.deg2rad(readings[joint]) for joint in JOINT_NAMES}
     p_cube, _ = forward_kinematics(q_current_rad)
-    print("Cube (m):", p_cube)
+    print("Cube (m):", np.array([-p_cube[1], p_cube[0], p_cube[2]]))
     print("Gripper raw:", bus.sync_read("Present_Position", "gripper", normalize=False, num_retry=BUS_RETRIES)["gripper"])
 
     joint_limits_deg = calibrated_joint_ranges_deg(calibration)
-    p_place = np.array([PLACE_XY_M[0], PLACE_XY_M[1], p_cube[2]])
+    p_place = np.array([PLACE_XY_M[1], -PLACE_XY_M[0], p_cube[2]])
     # A cube grasp is symmetric under a 180 degree roll.
     wrist_roll_rad = q_current_rad["wrist_roll"]
     roll_lo, roll_hi = np.deg2rad(joint_limits_deg["wrist_roll"])
@@ -402,7 +403,8 @@ def run_pick_and_place(bus, calibration):
     )
 
     for name, result in waypoints.items():
-        print(f"\n{name} target (m):", result["target_m"])
+        t = result["target_m"]
+        print(f"\n{name} target (m):", np.array([-t[1], t[0], t[2]]))
         if "q_deg" not in result:
             print("  Rejected:", result["reason"])
             continue

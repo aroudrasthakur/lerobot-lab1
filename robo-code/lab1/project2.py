@@ -13,11 +13,18 @@ import numpy as np
 PORT_ID = "COM3"  # REPLACE WITH YOUR PORT!
 ROBOT_NAME = "group_11"  # REPLACE WITH YOUR ROBOT NAME!
 
-# Demo values are entered at runtime. These are prompt defaults only.
 MAX_OBSTACLES = 25
-DEFAULT_OBJECT_RADIUS = 0.025
-DEFAULT_TRANSPORT_HEIGHT = 0.10
-DEFAULT_OBJECT_Z = 0.02
+# User frame: +Y forward, +X right. Grasp height is table z = 0.
+OBJECT_START = (-0.07449636, 0.11737821)
+GOAL = (0.05, 0.20)
+OBJECT_Z = 0.0
+TRANSPORT_HEIGHT = OBJECT_Z + 0.015
+CUBE_EDGE_M = 0.03
+OBJECT_RADIUS = CUBE_EDGE_M / 2.0
+OBSTACLE_BUFFER_M = 0.0185
+OBSTACLE_1 = ((-0.07335432, 0.16529252), (-0.05344193, 0.1929494))
+OBSTACLE_2 = ((0.00671597, 0.12888207), (0.03017239, 0.21836256))
+OBSTACLES = [OBSTACLE_1, OBSTACLE_2]
 
 JOINT_NAMES = (
     "shoulder_pan",
@@ -35,14 +42,13 @@ IK_POSITION_TOLERANCE_M = 0.005
 ARM_WAYPOINT_SECONDS = 4.0
 GRIPPER_MOVE_SECONDS = 1.5
 GRIPPER_OPEN_RAW = 3400
-GRIPPER_CLOSED_RAW = 2000
+# Lower ticks = more closed. Calibrated closed is 2033.
+GRIPPER_CLOSED_RAW = 1850
 HOME_M = np.array([0.18, 0.00, 0.08])
 JOINT_LIMIT_MARGIN_DEG = 3.0
 BUS_RETRIES = 3
 MOTOR_POSITION_RESOLUTION = 4096
 
-# Extra inflation beyond the object radius for gripper width and joint-space sag.
-PLANNING_MARGIN_M = 0.010
 COLLISION_SAMPLE_M = 0.010
 IK_SAMPLE_M = 0.025
 PATH_STEP_M = 0.025
@@ -51,6 +57,8 @@ PRM_CONNECTION_RADIUS_M = 0.12
 CORNER_NUDGE_M = 0.08
 TRANSPORT_SPEED_MPS = 0.04
 MIN_TRANSPORT_SECONDS = 0.7
+
+# Typed/printed XY: +Y forward, +X right (standing behind). FK/IK stay in the robot base frame.
 
 
 def dh_transform(theta, d, a, alpha):
@@ -466,18 +474,20 @@ def plan_transport_xy(
     wrist_roll_rad,
     object_radius,
 ):
-    """Plan a 2D path for the object center among Minkowski-grown rectangles."""
+    """Plan a 2D path among rectangles grown by a 1 cm buffer."""
     if len(obstacles) > MAX_OBSTACLES:
         raise ValueError(f"at most {MAX_OBSTACLES} obstacles are supported")
 
     clear_ik_cache()
-    clearance = object_radius + PLANNING_MARGIN_M
-    inflated = [inflate_rect(obs, clearance) for obs in obstacles]
+    inflated = [inflate_rect(obs, OBSTACLE_BUFFER_M) for obs in obstacles]
 
     start = np.asarray(start_xy, dtype=float)
     goal = np.asarray(goal_xy, dtype=float)
-    print(f"\nC-space inflation: {clearance:.3f} m")
-    print("Inflated obstacles:", inflated)
+    print(f"\nObstacles grown by {OBSTACLE_BUFFER_M:.3f} m buffer.")
+    print(
+        "Obstacles (user xy):",
+        [((-ymax, xmin), (-ymin, xmax)) for (xmin, ymin), (xmax, ymax) in inflated],
+    )
     print("Joint-limit workspace (deg):", joint_limits_deg)
 
     if point_collides(start, inflated):
@@ -507,9 +517,9 @@ def plan_transport_xy(
     dense = densify_path(path)
     print(f"Planner: {method}")
     print(f"Roadmap: {n_nodes} vertices, {n_edges} edges")
-    print("Path vertices (m):")
+    print("Path vertices (m, +Y forward, +X right):")
     for p in path:
-        print(f"  ({p[0]:.3f}, {p[1]:.3f})")
+        print(f"  ({-p[1]:.3f}, {p[0]:.3f})")
     print(f"Dense waypoints: {len(dense)}")
     return dense, method
 
@@ -604,7 +614,8 @@ def hold_then_release(bus):
 
 
 def print_waypoint(name, result):
-    print(f"\n{name} target (m):", result["target_m"])
+    t = result["target_m"]
+    print(f"\n{name} target (m):", np.array([-t[1], t[0], t[2]]))
     if "q_deg" not in result:
         print("  Rejected:", result["reason"])
         return
@@ -648,7 +659,7 @@ def execute_pick_and_place(bus, waypoints, gripper_open, gripper_closed):
                 for i, pose in enumerate(waypoints["TRANSPORT"]):
                     target = pose["target_m"]
                     distance = 0.0 if last_xyz is None else float(np.linalg.norm(target - last_xyz))
-                    print(f"\nTRANSPORT {i + 1}/{len(waypoints['TRANSPORT'])} {target}")
+                    print(f"\nTRANSPORT {i + 1}/{len(waypoints['TRANSPORT'])} {np.array([-target[1], target[0], target[2]])}")
                     move(bus, pose["q_deg"], move_seconds_for(distance))
                     last_xyz = target
             elif name:
@@ -677,126 +688,29 @@ def read_taught_pose(bus):
     return p, q_current_rad, gripper_raw
 
 
-def parse_floats(text):
-    return [float(part) for part in text.replace(",", " ").split()]
-
-
-def prompt_line(message):
-    return input(message).strip()
-
-
-def prompt_floats(message, n=None, default=None):
-    hint = ""
-    if default is not None:
-        hint = " [" + " ".join(f"{v:g}" for v in default) + "]"
-    while True:
-        text = prompt_line(f"{message}{hint}: ")
-        if not text:
-            if default is None:
-                print("  Please enter a value.")
-                continue
-            values = list(default)
-        else:
-            try:
-                values = parse_floats(text)
-            except ValueError:
-                print("  Could not parse numbers. Example: 0.18 -0.10")
-                continue
-        if n is not None and len(values) != n:
-            print(f"  Expected {n} numbers, got {len(values)}.")
-            continue
-        return values
-
-
-def prompt_optional_xy(message):
-    while True:
-        text = prompt_line(f"{message} (blank = teach from gripper): ")
-        if not text:
-            return None
-        try:
-            values = parse_floats(text)
-        except ValueError:
-            print("  Could not parse numbers. Example: 0.18 -0.10")
-            continue
-        if len(values) != 2:
-            print("  Enter x y, or leave blank to teach from the gripper.")
-            continue
-        return tuple(values)
-
-
-def prompt_yes_no(message, default=True):
-    suffix = " [Y/n]: " if default else " [y/N]: "
-    while True:
-        text = prompt_line(message + suffix).lower()
-        if not text:
-            return default
-        if text in ("y", "yes"):
-            return True
-        if text in ("n", "no"):
-            return False
-        print("  Enter y or n.")
-
-
-def prompt_obstacles():
-    print(
-        "\nEnter rectangular obstacles as xmin ymin xmax ymax in meters.\n"
-        f"Leave a line blank when finished. At most {MAX_OBSTACLES} obstacles."
-    )
-    obstacles = []
-    while len(obstacles) < MAX_OBSTACLES:
-        text = prompt_line(f"  Obstacle {len(obstacles) + 1}: ")
-        if not text:
-            break
-        try:
-            values = parse_floats(text)
-        except ValueError:
-            print("  Could not parse numbers. Example: 0.20 -0.03 0.26 0.03")
-            continue
-        if len(values) != 4:
-            print("  Expected xmin ymin xmax ymax.")
-            continue
-        xmin, ymin, xmax, ymax = values
-        if xmin > xmax:
-            xmin, xmax = xmax, xmin
-        if ymin > ymax:
-            ymin, ymax = ymax, ymin
-        obstacles.append(((xmin, ymin), (xmax, ymax)))
-        print(f"    stored (({xmin:g}, {ymin:g}), ({xmax:g}, {ymax:g}))")
-    return obstacles
-
-
 def prompt_demo_config():
-    print("\nEnter the test configuration in meters, robot base frame.")
-    object_start = prompt_optional_xy("Object start x y")
-    goal = tuple(prompt_floats("Goal x y", n=2))
-    while True:
-        object_radius = prompt_floats("Object radius", n=1, default=(DEFAULT_OBJECT_RADIUS,))[0]
-        if object_radius > 0:
-            break
-        print("  Object radius must be positive.")
-    while True:
-        transport_height = prompt_floats(
-            "Transport height", n=1, default=(DEFAULT_TRANSPORT_HEIGHT,)
-        )[0]
-        if transport_height > 0:
-            break
-        print("  Transport height must be positive.")
-    obstacles = prompt_obstacles()
-    teach_start = object_start is None or prompt_yes_no(
-        "Align gripper with the object to capture grasp height", default=True
+    print(
+        "\nTest configuration (meters).\n"
+        "  Origin is the center of the base.\n"
+        "  +Y is forward (in front of the robot).\n"
+        "  +X is to the right when standing behind the robot.\n"
+        "  +Z is up.\n"
+        f"  Object start is fixed at {OBJECT_START}, z={OBJECT_Z:g}.\n"
+        f"  Goal is fixed at {GOAL}, z={OBJECT_Z:g}.\n"
+        f"  Obstacle 1 is fixed at {OBSTACLE_1}.\n"
+        f"  Obstacle 2 is fixed at {OBSTACLE_2}.\n"
+        f"  Object is a {CUBE_EDGE_M * 100:g} cm cube.\n"
+        f"  Transport height is {TRANSPORT_HEIGHT:g} m (1 cm off the ground)."
     )
-    object_z = None
-    if not teach_start:
-        object_z = prompt_floats("Grasp height z", n=1, default=(DEFAULT_OBJECT_Z,))[0]
 
     config = {
-        "obstacles": obstacles,
-        "object_start": object_start,
-        "goal": goal,
-        "object_radius": object_radius,
-        "transport_height": transport_height,
-        "object_z": object_z,
-        "teach_start": teach_start,
+        "obstacles": OBSTACLES,
+        "object_start": OBJECT_START,
+        "goal": GOAL,
+        "object_radius": OBJECT_RADIUS,
+        "transport_height": TRANSPORT_HEIGHT,
+        "object_z": OBJECT_Z,
+        "teach_start": False,
     }
     print("\nUsing configuration")
     for key, value in config.items():
@@ -805,31 +719,23 @@ def prompt_demo_config():
 
 
 def plan_mission(bus, calibration, config):
-    if config["teach_start"]:
-        input("\nTorque off. Align the gripper with the object, then press Enter.")
-        p_taught, q_current_rad, gripper_raw = read_taught_pose(bus)
-        print("Taught pose (m):", p_taught)
-        print("Gripper raw:", gripper_raw)
-        start_xy = (
-            p_taught[:2]
-            if config["object_start"] is None
-            else np.asarray(config["object_start"], dtype=float)
-        )
-        object_z = float(p_taught[2])
-        wrist_roll_rad = q_current_rad["wrist_roll"]
-    else:
-        p_taught, q_current_rad, gripper_raw = read_taught_pose(bus)
-        print("Current pose (m):", p_taught)
-        print("Gripper raw:", gripper_raw)
-        start_xy = np.asarray(config["object_start"], dtype=float)
-        object_z = float(config["object_z"])
-        wrist_roll_rad = 0.0
+    p_taught, q_current_rad, gripper_raw = read_taught_pose(bus)
+    print("Current pose (m):", np.array([-p_taught[1], p_taught[0], p_taught[2]]))
+    print("Gripper raw:", gripper_raw)
+    x, y = config["object_start"]
+    start_xy = np.array([y, -x], dtype=float)
+    object_z = float(config["object_z"])
+    wrist_roll_rad = 0.0
 
-    goal_xy = np.asarray(config["goal"], dtype=float)
+    gx, gy = config["goal"]
+    goal_xy = np.array([gy, -gx], dtype=float)
+    obstacles = []
+    for (xmin, ymin), (xmax, ymax) in config["obstacles"]:
+        obstacles.append(((ymin, -xmax), (ymax, -xmin)))
     p_cube = np.array([start_xy[0], start_xy[1], object_z], dtype=float)
     p_place = np.array([goal_xy[0], goal_xy[1], object_z], dtype=float)
-    print("Cube (m):", p_cube)
-    print("Place (m):", p_place)
+    print("Cube (m):", np.array([-p_cube[1], p_cube[0], p_cube[2]]))
+    print("Place (m):", np.array([-p_place[1], p_place[0], p_place[2]]))
 
     joint_limits_deg = calibrated_joint_ranges_deg(calibration)
     print("Calibrated joint workspace (deg):")
@@ -844,7 +750,7 @@ def plan_mission(bus, calibration, config):
         start_xy,
         goal_xy,
         config["transport_height"],
-        config["obstacles"],
+        obstacles,
         joint_limits_deg,
         wrist_roll_rad,
         config["object_radius"],

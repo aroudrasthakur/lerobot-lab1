@@ -44,15 +44,25 @@ KP, KD, KI = 1.05, 0.18, 0.04
 CMD_DQ_SMOOTH = 0.55
 I_CLAMP = 2.0
 J_LAMBDA = 0.08
-J_DELTA_DEG = 2.0
+J_DELTA_DEG = 5.0  # sweep is center +/- this
+J_SAMPLES = 7  # points per sweep direction
+J_MOVE_S = 0.8  # eased move time between points
+J_SETTLE_S = 0.5
+J_MIN_COL = 0.3  # |dfeature/dq| below this means the joint/camera didn't really move
 J_CALIB_PATH = "jacobian_calib.json"
 USE_ANALYTIC_J = False
 TARGET_Z_M = 0.25
-VEL_LIMIT = {j: 0.5 for j in ("shoulder_pan", "shoulder_lift", "wrist_flex")}
-ACC_LIMIT = {j: 0.85 for j in ("shoulder_pan", "shoulder_lift", "wrist_flex")}
+VEL_LIMIT = {j: 0.6 for j in ("shoulder_pan", "shoulder_lift", "wrist_flex")}
+ACC_LIMIT = {j: 3.0 for j in ("shoulder_pan", "shoulder_lift", "wrist_flex")}
+MAX_LEAD = np.deg2rad(4.0)  # max commanded-vs-measured gap (servo sag/deadband vs windup)
+BROYDEN_A = 0.15  # online J update rate (0 = keep calibrated J fixed)
+BROYDEN_MIN_DEG = 1.5  # joint motion needed before an update (rejects noise)
+LIMIT_TOL = np.deg2rad(0.5)  # within this of a limit a joint counts as pinned
+STALL_S = 1.0  # servo lagging its command by ~MAX_LEAD this long = stalled on a stop
+BUS_ERR_MAX = 20  # consecutive serial failures before giving up
 TABLE_Z_M, BASE_R_M = 0.0, 0.22
 AUTONOMOUS_MOTION = True
-NULLSPACE_GAIN = 0.15
+NULLSPACE_GAIN = 0.0  # >0 drifts the image: J is only locally valid
 T_TOOL_CAM = np.array([
     [1, 0, 0, 0.0],
     [0, 1, 0, 0.0],
@@ -141,9 +151,9 @@ def cam_T(q):
     return fk_T(q) @ T_TOOL_CAM
 
 
-def workspace_ok(q) -> bool:
+def workspace_ok(q, z_floor=TABLE_Z_M + 0.01) -> bool:
     p = tool_pos(q)
-    if not np.all(np.isfinite(p)) or p[2] < TABLE_Z_M + 0.01:
+    if not np.all(np.isfinite(p)) or p[2] < z_floor:
         return False
     return float(np.hypot(p[0], p[1])) > 0.03
 
@@ -218,7 +228,7 @@ def detect(mask, prev=None, hsv=None):
     n, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
     h, w = mask.shape[:2]
     cx0, cy0 = w / 2, h / 2
-    best, best_s = None, -1.0
+    best, best_s = None, -np.inf  # prev only ranks blobs; it must never veto a reappearing cube
     for i in range(1, n):
         area = stats[i, cv2.CC_STAT_AREA]
         if area < MIN_AREA:
@@ -280,6 +290,9 @@ def load_J():
     J = np.array(d["J"], dtype=float)
     if J.shape != (2, len(CTRL_JOINTS)) or joints != list(CTRL_JOINTS):
         return None
+    if np.linalg.norm(J, axis=0).max() < J_MIN_COL:
+        print(f"Ignoring {J_CALIB_PATH}: J too small (camera barely moved during calib), using default_J")
+        return None
     return J, joints
 
 
@@ -335,29 +348,50 @@ def calibrate_J(bus, cam, q0, joints, limits):
     if wait_for_feature(cam) is None:
         raise RuntimeError("Target not visible for Jacobian calibration.")
     d = np.deg2rad(J_DELTA_DEG)
-    cols = []
+    cols, cur = [], dict(q0)
     bus.enable_torque(num_retry=BUS_RETRIES)
+    q_cmd(bus, q0)
 
-    def at(q):
-        q_cmd(bus, q)
-        time.sleep(0.35)
-        for k in ARM_JOINTS:
-            q[k] = q_read(bus)[k]
-        return wait_for_feature(cam, 1.5)
+    def glide(q):  # smooth cosine-eased move from the current command to q
+        nonlocal cur
+        n = max(int(J_MOVE_S * 50), 1)
+        for k in range(1, n + 1):
+            s = 0.5 - 0.5 * np.cos(np.pi * k / n)
+            q_cmd(bus, {m: cur[m] + s * (q[m] - cur[m]) for m in ARM_JOINTS})
+            time.sleep(J_MOVE_S / n)
+        cur = dict(q)
+        time.sleep(J_SETTLE_S)
+        return q_read(bus), wait_for_feature(cam, 1.5)
 
     try:
         for j in joints:
-            qp, qm = dict(q0), dict(q0)
-            qp[j] = float(np.clip(q0[j] + d, *limits[j]))
-            qm[j] = float(np.clip(q0[j] - d, *limits[j]))
-            fp, fm = at(qp), at(qm)
-            if fp is None or fm is None:
-                raise RuntimeError(f"Lost target while probing {j}")
-            cols.append((fp - fm) / (2 * d))
-        q_cmd(bus, q0)
+            lo, hi = min(limits[j][0], q0[j]), max(limits[j][1], q0[j])  # never jump back into range
+            c = float(np.clip(q0[j], lo + d, hi - d))
+            if c != q0[j]:
+                print(f"{j} at {np.degrees(q0[j]):.1f} deg is near/outside limits "
+                      f"[{np.degrees(lo):.1f}, {np.degrees(hi):.1f}]; probing around {np.degrees(c):.1f}")
+            offs = np.linspace(-d, d, J_SAMPLES)
+            qs, fs = [], []
+            for o in np.r_[offs, offs[::-1]]:  # sweep up then back down (averages servo hysteresis)
+                m, f = glide({**q0, j: c + o})
+                if f is None:
+                    raise RuntimeError(f"Lost target while probing {j}")
+                qs.append(m[j])
+                fs.append(f)
+            qs, fs = np.array(qs), np.array(fs)
+            moved = qs.max() - qs.min()
+            col = np.polyfit(qs - qs.mean(), fs, 1)[0]  # least-squares slope per image axis
+            print(f"{j}: cmd {np.degrees(2 * d):.1f} deg, moved {np.degrees(moved):.1f} deg, "
+                  f"slope {np.round(col, 3)} /rad over {len(qs)} samples")
+            if moved < d:
+                raise RuntimeError(f"{j} did not move (torque/limits/power?)")
+            cols.append(col)
+            glide(q0)
     finally:
         bus.disable_torque()
     J = np.array(cols).T
+    if np.linalg.norm(J, axis=0).max() < J_MIN_COL:
+        raise RuntimeError(f"Joints moved but image barely changed; is the camera mounted on the wrist?\nJ=\n{J}")
     save_J(J, list(joints))
     return J
 
@@ -388,24 +422,44 @@ def nullspace_dq(q, limits, joints):
     return NULLSPACE_GAIN * np.array([mid[j] - q[j] for j in joints])
 
 
-def sanitize_q(q, q_prev, dq, limits, dt, v_prev=None):
-    cmd = {**q_prev, **{j: q_prev[j] + dq[i] for i, j in enumerate(CTRL_JOINTS)}}
-    v_prev = v_prev or {j: 0.0 for j in CTRL_JOINTS}
-    for j in CTRL_JOINTS:
-        v = (cmd[j] - q_prev[j]) / max(dt, 1e-3)
-        v = float(np.clip(v, -VEL_LIMIT[j], VEL_LIMIT[j]))
-        a = (v - v_prev[j]) / max(dt, 1e-3)
-        if abs(a) > ACC_LIMIT[j]:
-            v = v_prev[j] + np.sign(a) * ACC_LIMIT[j] * dt
-        cmd[j] = q_prev[j] + v * dt
-        lo, hi = limits[j]
-        if not (lo <= cmd[j] <= hi):
-            return None
-    if not workspace_ok(cmd):
-        return None
+def solve_dq(J, u, q, limits, joints):
+    # joints pinned at a limit and pushing outward are dropped so the others take up their share;
+    # they rejoin automatically as soon as the solve asks them to move back inward
+    act = np.ones(len(joints), bool)
+    while True:
+        dq = np.zeros(len(joints))
+        if act.any():
+            dq[act] = -(dls_pinv(J[:, act]) @ u)
+        out = [i for i, j in enumerate(joints) if act[i] and (
+            (q[j] <= limits[j][0] + LIMIT_TOL and dq[i] < 0) or (q[j] >= limits[j][1] - LIMIT_TOL and dq[i] > 0))]
+        if not out:
+            return dq, act
+        act[out] = False
+
+
+def J_ok(Jn, J0):
+    # reject online updates that flip a column, blow it up/collapse it, or make J near-singular
+    r = np.linalg.norm(Jn, axis=0) / np.maximum(np.linalg.norm(J0, axis=0), 1e-6)
+    s, s0 = np.linalg.svd(Jn, compute_uv=False), np.linalg.svd(J0, compute_uv=False)
+    return bool(np.all((r > 0.33) & (r < 3.0)) and np.all(np.sum(Jn * J0, axis=0) > 0)
+                and s[-1] / s[0] > 0.5 * s0[-1] / s0[0])
+
+
+def sanitize_q(q_meas, q_ref, qd, limits, dt, v_prev, z_floor=TABLE_Z_M + 0.01):
+    # qd is a joint velocity (rad/s), integrated from the last *commanded* pose q_ref
+    cmd, why = dict(q_ref), "ok"
+    for i, j in enumerate(CTRL_JOINTS):
+        v = float(np.clip(qd[i], -VEL_LIMIT[j], VEL_LIMIT[j]))
+        v = float(np.clip(v, v_prev[j] - ACC_LIMIT[j] * dt, v_prev[j] + ACC_LIMIT[j] * dt))
+        c = float(np.clip(q_ref[j] + v * dt, q_meas[j] - MAX_LEAD, q_meas[j] + MAX_LEAD))
+        # out-of-range joints may only move back toward the range, never get yanked into it
+        cmd[j] = float(np.clip(c, min(limits[j][0], q_ref[j]), max(limits[j][1], q_ref[j])))
+        why = "limit:" + j if cmd[j] != c else why
     if not all(np.isfinite(cmd[j]) for j in ARM_JOINTS):
-        return None
-    return cmd
+        return None, "nan"
+    if not workspace_ok(cmd, z_floor) and tool_pos(cmd)[2] < tool_pos(q_ref)[2] - 1e-4:  # only block going lower
+        return None, "workspace(z=%.3f)" % tool_pos(cmd)[2]
+    return cmd, why
 
 
 # --- FSM ---
@@ -454,6 +508,7 @@ def draw(frame, mask, det, ex, ey, meta):
         f"pan={np.degrees(meta['q'].get('shoulder_pan', 0)):.1f} "
         f"lift={np.degrees(meta['q'].get('shoulder_lift', 0)):.1f} "
         f"wf={np.degrees(meta['q'].get('wrist_flex', 0)):.1f}",
+        f"cmd={meta.get('why', '')} qd(deg/s)={np.round(meta.get('dq', []), 1)}",
     ]
     for i, t in enumerate(lines):
         cv2.putText(vis, t, (12, 24 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 240), 2)
@@ -586,6 +641,11 @@ def run_loop(bus, log_path=None):
     prev_pix = None
     q = q_read(bus)
     q_hold = dict(q)
+    q_hist, b_ref, J0, stall_t, bus_err = [], None, J.copy(), {}, 0
+    z0 = float(tool_pos(q)[2])
+    z_floor = min(TABLE_Z_M + 0.01, z0 - 0.05)  # FK z can be offset after a motor recalibration
+    if z0 < TABLE_Z_M + 0.01:
+        print(f"FK says tool z={z0:.3f} m at start (below table): floor relaxed to {z_floor:.3f} m")
     writer, log_f = None, None
     if log_path:
         log_f = open(log_path, "w", newline="")
@@ -594,6 +654,18 @@ def run_loop(bus, log_path=None):
     t_prev, fps_t, fps_n = time.time(), time.time(), 0
     cv2.namedWindow("vs")
     bus.enable_torque(num_retry=BUS_RETRIES) if AUTONOMOUS_MOTION else None
+
+    def send(qc):  # a dropped write is retried next frame; only persistent failure aborts
+        nonlocal bus_err
+        try:
+            q_cmd(bus, qc)
+            bus_err = 0
+        except (ConnectionError, RuntimeError, OSError) as e:
+            bus_err += 1
+            if bus_err >= BUS_ERR_MAX:
+                raise
+            print(f"bus write failed ({bus_err}/{BUS_ERR_MAX}): {e}")
+
     try:
         while True:
             frame, ft = cam.get()
@@ -634,13 +706,50 @@ def run_loop(bus, log_path=None):
                 ctrl_mode = "PID"
             elif key == ord("c") and state in ("WAIT", "CENTERED"):
                 J = calibrate_J(bus, cam, q, joints, limits)
+                J0 = J.copy()
+                bus.enable_torque(num_retry=BUS_RETRIES)
+                q_hold = q_read(bus)
             if state == "LOST":
                 reset_pid(cs)
                 dq_filt = np.zeros(len(CTRL_JOINTS))
+                prev_pix, J = None, J0.copy()
 
-            q_meas = q_read(bus)
+            try:
+                q_meas = q_read(bus)
+                bus_err = 0
+            except (ConnectionError, RuntimeError, OSError) as e:
+                bus_err += 1
+                if bus_err >= BUS_ERR_MAX:
+                    raise
+                print(f"bus read failed ({bus_err}/{BUS_ERR_MAX}): {e}")
+                continue
             for j in ARM_JOINTS:
                 q[j] = q_meas[j]
+            for j in joints:  # stalled on a mechanical stop / overload trip: stop pushing, re-arm torque
+                if AUTONOMOUS_MOTION and state != "ESTOP" and abs(q_hold[j] - q[j]) > 0.8 * MAX_LEAD:
+                    stall_t.setdefault(j, now)
+                    if now - stall_t[j] > STALL_S:
+                        print(f"{j} stalled ({np.degrees(q_hold[j] - q[j]):.1f} deg behind), re-syncing")
+                        q_hold[j], v_prev[j] = q[j], 0.0
+                        stall_t.pop(j)
+                        bus.enable_torque(num_retry=BUS_RETRIES)
+                else:
+                    stall_t.pop(j, None)
+            q_hist = (q_hist + [(now, np.array([q[j] for j in joints]))])[-40:]
+            if det and state == "TRACK" and BROYDEN_A > 0 and not USE_ANALYTIC_J:
+                f = (np.array(det["centroid"]) - [CAM_W / 2, CAM_H / 2]) / [CAM_W / 2, CAM_H / 2]
+                qf = min(q_hist, key=lambda h: abs(h[0] - ft))[1]  # joints at frame capture time
+                if b_ref is None:
+                    b_ref = (f, qf)
+                else:
+                    df, dqv = f - b_ref[0], qf - b_ref[1]
+                    if dqv @ dqv > np.deg2rad(BROYDEN_MIN_DEG) ** 2:
+                        Jn = J + BROYDEN_A * np.outer(df - J @ dqv, dqv) / (dqv @ dqv)
+                        if np.linalg.norm(df) < 0.5 and J_ok(Jn, J0):  # skip detection jumps / bad fits
+                            J = Jn
+                        b_ref = (f, qf)
+            else:
+                b_ref = None
             cmd = None
             if (
                 AUTONOMOUS_MOTION
@@ -656,23 +765,32 @@ def run_loop(bus, log_path=None):
                 u = pid_step(cs, ex, ey, dt, ctrl_mode)
                 if J_use.shape[1] != len(joints):
                     J_use = default_J()
-                J_p = dls_pinv(J_use)
-                dq_raw = -(J_p @ u)
-                if NULLSPACE_GAIN > 0 and len(joints) >= 2:
-                    ns = nullspace_dq(q, limits, joints)
-                    dq_raw += (np.eye(len(joints)) - J_p @ J_use) @ ns
+                dq_raw, act = solve_dq(J_use, u, q_hold, limits, joints)
+                if NULLSPACE_GAIN > 0 and act.all():
+                    J_p = dls_pinv(J_use)
+                    dq_raw += (np.eye(len(joints)) - J_p @ J_use) @ nullspace_dq(q, limits, joints)
                 dq_filt = CMD_DQ_SMOOTH * dq_raw + (1.0 - CMD_DQ_SMOOTH) * dq_filt
-                cmd = sanitize_q(q, q, dq_filt, limits, dt, v_prev)
+                dq_filt[~act] = 0.0
+                dtc = min(dt, 0.1)
+                cmd, why = sanitize_q(q, q_hold, dq_filt, limits, dtc, v_prev, z_floor)
+                if not act.all():
+                    why = "pinned:" + ",".join(j for i, j in enumerate(joints) if not act[i])
                 if cmd:
                     for j in CTRL_JOINTS:
-                        v_prev[j] = (cmd[j] - q[j]) / max(dt, 1e-3)
-                    q_cmd(bus, cmd)
+                        v_prev[j] = (cmd[j] - q_hold[j]) / dtc
                     q_hold = dict(cmd)
-            elif state in ("CENTERED", "ESTOP", "LOST", "WAIT"):
+                    send(q_hold)
+            else:
+                why = "hold" if state != "TRACK" else "deadband"
+                v_prev = {j: 0.0 for j in CTRL_JOINTS}
+                dq_filt = np.zeros(len(CTRL_JOINTS))
                 if state != "ESTOP" and AUTONOMOUS_MOTION:
-                    q_cmd(bus, q_hold)
+                    send(q_hold)
+            if not AUTONOMOUS_MOTION:
+                why = "AUTONOMOUS_MOTION=False"
 
-            meta = {"state": state, "ctrl": ctrl_mode, "fps": fps, "mag": mag, "q": q}
+            meta = {"state": state, "ctrl": ctrl_mode, "fps": fps, "mag": mag, "q": q, "why": why,
+                    "dq": np.degrees(dq_filt)}
             if frame is not None:
                 if mask is None:
                     mask = segment(frame)

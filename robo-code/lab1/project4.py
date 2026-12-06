@@ -1,5 +1,5 @@
 # project4.py — SO-101 image-based visual servoing (self-contained; DH aligned with project2).
-# Bring-up: tune -> run (AUTONOMOUS_MOTION=False) -> probe -> calib -> PD/PID -> analyze.
+# Bring-up: tune -> pose --arm -> probe --arm -> calib --arm -> run --arm -> analyze.
 from __future__ import annotations
 
 import argparse
@@ -17,15 +17,20 @@ from lerobot.motors import Motor, MotorCalibration, MotorNormMode
 from lerobot.motors.feetech import FeetechMotorsBus
 
 # --- CONFIG ---
-PORT_ID = "COM4"
+PORT_ID = os.environ.get("SO101_PORT", "")
 ROBOT_NAME = "group_11"
 JOINT_NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 ARM_JOINTS = JOINT_NAMES[:5]
-CTRL_JOINTS = ("shoulder_pan", "shoulder_lift", "wrist_flex")
+# Professor update: track with J1-J3 and hold J4 at zero so the camera points outward.
+CTRL_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex")
+WRIST_FLEX_HOLD_RAD = np.deg2rad(40.0)
+WRIST_READY_TOL_DEG = 5.0
+POSE_MOVE_S = 3.0
 BUS_RETRIES = 3
 MOTOR_RES = 4096
 JOINT_MARGIN_DEG = 3.0
-CAM_IDX, CAM_W, CAM_H = 0, 640, 480
+CAM_IDX = int(os.environ.get("SO101_CAMERA_INDEX", "0"))
+CAM_W, CAM_H = 640, 480
 CAM_SET_RES = False  # cap.set can hang on some UVC cameras (Windows)
 FRAME_STALE_S = 0.5
 BLUR_K = 3
@@ -43,25 +48,29 @@ LOST_FRAMES = 12
 KP, KD, KI = 1.05, 0.18, 0.04
 CMD_DQ_SMOOTH = 0.55
 I_CLAMP = 2.0
-J_LAMBDA = 0.08
+J_LAMBDA = 0.20
 J_DELTA_DEG = 5.0  # sweep is center +/- this
-J_SAMPLES = 7  # points per sweep direction
+J_SAMPLES = 4  # points per sweep direction; reverse sweep reduces drift/hysteresis bias
 J_MOVE_S = 0.8  # eased move time between points
 J_SETTLE_S = 0.5
 J_MIN_COL = 0.3  # |dfeature/dq| below this means the joint/camera didn't really move
+J_MIN_SINGULAR_RATIO = 0.015  # reject effectively rank-deficient 3D calibrations
 J_CALIB_PATH = "jacobian_calib.json"
 USE_ANALYTIC_J = False
 TARGET_Z_M = 0.25
-VEL_LIMIT = {j: 0.6 for j in ("shoulder_pan", "shoulder_lift", "wrist_flex")}
-ACC_LIMIT = {j: 3.0 for j in ("shoulder_pan", "shoulder_lift", "wrist_flex")}
+FEATURE_DIM = 3
+FEATURE_SAMPLES = 3
+DEPTH_FEATURE_SCALE = 0.5  # 0.5*log(area fraction) is approximately -log(depth)
+AREA_EPS = 1e-9
+VEL_LIMIT = {j: 0.06 for j in CTRL_JOINTS}
+ACC_LIMIT = {j: 0.25 for j in CTRL_JOINTS}
 MAX_LEAD = np.deg2rad(4.0)  # max commanded-vs-measured gap (servo sag/deadband vs windup)
-BROYDEN_A = 0.15  # online J update rate (0 = keep calibrated J fixed)
+BROYDEN_A = 0.0  # moving targets corrupt online secant updates; keep the calibrated J fixed
 BROYDEN_MIN_DEG = 1.5  # joint motion needed before an update (rejects noise)
 LIMIT_TOL = np.deg2rad(0.5)  # within this of a limit a joint counts as pinned
 STALL_S = 1.0  # servo lagging its command by ~MAX_LEAD this long = stalled on a stop
 BUS_ERR_MAX = 20  # consecutive serial failures before giving up
 TABLE_Z_M, BASE_R_M = 0.0, 0.22
-AUTONOMOUS_MOTION = True
 NULLSPACE_GAIN = 0.0  # >0 drifts the image: J is only locally valid
 T_TOOL_CAM = np.array([
     [1, 0, 0, 0.0],
@@ -90,6 +99,8 @@ def joint_limits_rad(cal):
 
 
 def connect_bus(cal):
+    if not PORT_ID:
+        raise RuntimeError("Robot port is required. Pass --port /dev/cu.usbmodem... or set SO101_PORT.")
     bus = FeetechMotorsBus(
         port=PORT_ID,
         motors={
@@ -119,6 +130,20 @@ def q_cmd(bus, q_rad: dict[str, float]):
         normalize=True,
         num_retry=BUS_RETRIES,
     )
+
+
+def preload_and_enable(bus, q_rad, motors=ARM_JOINTS):
+    """Set safe goal registers while torque is off, then enable only requested motors."""
+    q_cmd(bus, q_rad)
+    bus.enable_torque(list(motors), num_retry=BUS_RETRIES)
+
+
+def require_matching_calibration(bus):
+    if not bus.is_calibrated:
+        raise RuntimeError(
+            f"{ROBOT_NAME}.json does not match the calibration stored in this physical arm. "
+            "Motion is blocked; use the correct arm calibration or perform a fresh calibration."
+        )
 
 
 # --- kinematics (SO-101 DH, same as project2) ---
@@ -238,11 +263,19 @@ def detect(mask, prev=None, hsv=None):
         x, y, bw, bh = stats[i, :4]
         if bw < 2 or bh < 2:
             continue
+        aspect = bw / bh
+        fill = area / max(bw * bh, 1)
+        if not 0.45 <= aspect <= 2.2 or fill < 0.35:
+            continue
         c = centroids[i]
         dist = np.hypot(c[0] - cx0, c[1] - cy0)
-        s = area - 0.5 * dist
+        diag = max(np.hypot(w, h), 1.0)
+        s = np.log1p(area) - 12.0 * dist / diag
         if prev:
-            s -= 2.0 * np.hypot(c[0] - prev[0], c[1] - prev[1])
+            dprev = np.hypot(c[0] - prev[0], c[1] - prev[1])
+            if dprev > 0.12 * diag:
+                continue
+            s -= 20.0 * dprev / diag
         if s > best_s:
             best_s, best = s, (c, (x, y, bw, bh), area, i)
     if best is None:
@@ -265,8 +298,8 @@ def detect(mask, prev=None, hsv=None):
     }
 
 
-def norm_error(det, ema=(0.0, 0.0)):
-    h, w = CAM_H, CAM_W
+def norm_error(det, frame_shape, ema=(0.0, 0.0)):
+    h, w = frame_shape[:2]
     ex = (det["centroid"][0] - w / 2) / (w / 2)
     ey = (det["centroid"][1] - h / 2) / (h / 2)
     ex = EMA_A * ex + (1 - EMA_A) * ema[0]
@@ -275,10 +308,29 @@ def norm_error(det, ema=(0.0, 0.0)):
     return ex, ey, mag, (ex, ey)
 
 
+def image_feature(det, frame_shape):
+    """Resolution-independent horizontal, vertical, and apparent-depth features."""
+    h, w = frame_shape[:2]
+    area_frac = max(float(det["area"]) / float(h * w), AREA_EPS)
+    return np.array([
+        (det["centroid"][0] - w / 2) / (w / 2),
+        (det["centroid"][1] - h / 2) / (h / 2),
+        DEPTH_FEATURE_SCALE * np.log(area_frac),
+    ])
+
+
+def target_feature(target_area_frac):
+    return np.array([0.0, 0.0, DEPTH_FEATURE_SCALE * np.log(max(target_area_frac, AREA_EPS))])
+
+
 # --- jacobian ---
 def default_J():
-    # rows: image (ex, ey); cols: pan, lift, wrist (empirical priors)
-    return np.array([[0.20, 0.03, 0.02], [0.02, -0.14, -0.12]], dtype=float)
+    # Display-only seed. Armed motion requires a calibration for pan, lift, elbow.
+    return np.array([
+        [0.20, 0.03, 0.02],
+        [0.02, -0.14, -0.12],
+        [0.00, 0.04, -0.06],
+    ], dtype=float)
 
 
 def load_J():
@@ -288,16 +340,31 @@ def load_J():
     d = json.loads(p.read_text())
     joints = list(d.get("joints", CTRL_JOINTS))
     J = np.array(d["J"], dtype=float)
-    if J.shape != (2, len(CTRL_JOINTS)) or joints != list(CTRL_JOINTS):
+    target_area_frac = float(d.get("target_area_frac", 0.0))
+    if (
+        J.shape != (FEATURE_DIM, len(CTRL_JOINTS))
+        or joints != list(CTRL_JOINTS)
+        or not 0.0 < target_area_frac < 1.0
+    ):
         return None
-    if np.linalg.norm(J, axis=0).max() < J_MIN_COL:
-        print(f"Ignoring {J_CALIB_PATH}: J too small (camera barely moved during calib), using default_J")
+    if np.any(np.linalg.norm(J, axis=0) < J_MIN_COL):
+        print(f"Ignoring {J_CALIB_PATH}: at least one joint barely moved the camera feature")
         return None
-    return J, joints
+    singular = np.linalg.svd(J, compute_uv=False)
+    if singular[-1] / max(singular[0], 1e-9) < J_MIN_SINGULAR_RATIO:
+        print(f"Ignoring {J_CALIB_PATH}: 3D Jacobian is rank-deficient")
+        return None
+    return J, joints, target_area_frac
 
 
-def save_J(J, joints):
-    Path(J_CALIB_PATH).write_text(json.dumps({"joints": joints, "J": J.tolist()}))
+def save_J(J, joints, target_area_frac):
+    Path(J_CALIB_PATH).write_text(json.dumps({
+        "version": 2,
+        "features": ["x", "y", "log_sqrt_area"],
+        "joints": joints,
+        "target_area_frac": float(target_area_frac),
+        "J": J.tolist(),
+    }, indent=2))
 
 
 def dls_pinv(J, lam=J_LAMBDA):
@@ -330,27 +397,29 @@ def feature_from_frame(cam: Cam):
     d = detect(mask, None, hsv)
     if not d:
         return None
-    h, w = f.shape[:2]
-    return np.array([(d["centroid"][0] - w / 2) / (w / 2), (d["centroid"][1] - h / 2) / (h / 2)])
+    return image_feature(d, f.shape)
 
 
-def wait_for_feature(cam: Cam, timeout=3.0):
+def wait_for_feature(cam: Cam, timeout=3.0, samples=FEATURE_SAMPLES):
+    values = []
     t0 = time.time()
     while time.time() - t0 < timeout:
         feat = feature_from_frame(cam)
         if feat is not None:
-            return feat
+            values.append(feat)
+            if len(values) >= samples:
+                return np.median(np.array(values), axis=0)
         time.sleep(0.05)
     return None
 
 
 def calibrate_J(bus, cam, q0, joints, limits):
-    if wait_for_feature(cam) is None:
+    base_start = wait_for_feature(cam)
+    if base_start is None:
         raise RuntimeError("Target not visible for Jacobian calibration.")
     d = np.deg2rad(J_DELTA_DEG)
     cols, cur = [], dict(q0)
-    bus.enable_torque(num_retry=BUS_RETRIES)
-    q_cmd(bus, q0)
+    preload_and_enable(bus, q0)
 
     def glide(q):  # smooth cosine-eased move from the current command to q
         nonlocal cur
@@ -363,6 +432,7 @@ def calibrate_J(bus, cam, q0, joints, limits):
         time.sleep(J_SETTLE_S)
         return q_read(bus), wait_for_feature(cam, 1.5)
 
+    base_end = None
     try:
         for j in joints:
             lo, hi = min(limits[j][0], q0[j]), max(limits[j][1], q0[j])  # never jump back into range
@@ -387,34 +457,50 @@ def calibrate_J(bus, cam, q0, joints, limits):
                 raise RuntimeError(f"{j} did not move (torque/limits/power?)")
             cols.append(col)
             glide(q0)
+        base_end = wait_for_feature(cam)
     finally:
         bus.disable_torque()
     J = np.array(cols).T
-    if np.linalg.norm(J, axis=0).max() < J_MIN_COL:
-        raise RuntimeError(f"Joints moved but image barely changed; is the camera mounted on the wrist?\nJ=\n{J}")
-    save_J(J, list(joints))
-    return J
+    if np.any(np.linalg.norm(J, axis=0) < J_MIN_COL):
+        raise RuntimeError(f"At least one joint barely changed the image feature; check the target and camera.\nJ=\n{J}")
+    singular = np.linalg.svd(J, compute_uv=False)
+    ratio = singular[-1] / max(singular[0], 1e-9)
+    print(f"3D singular values={np.round(singular, 3)} ratio={ratio:.3f}")
+    if ratio < J_MIN_SINGULAR_RATIO:
+        raise RuntimeError(
+            "3D calibration is rank-deficient. Keep the target fixed, keep its face square to the camera, "
+            "and recalibrate."
+        )
+    depth_feature = 0.5 * (
+        base_start[2] + (base_end[2] if base_end is not None else base_start[2])
+    )
+    target_area_frac = float(np.exp(depth_feature / DEPTH_FEATURE_SCALE))
+    save_J(J, list(joints), target_area_frac)
+    print(f"Saved target area fraction={target_area_frac:.5f}")
+    return J, target_area_frac
 
 
 # --- control ---
-def pid_step(cs, ex, ey, dt, mode):
+def pid_step(cs, error, dt, mode):
+    error = np.asarray(error, dtype=float)
     if mode == "P":
-        return np.array([KP * ex, KP * ey])
-    devx = (ex - cs.get("pex", ex)) / max(dt, 1e-3)
-    devy = (ey - cs.get("pey", ey)) / max(dt, 1e-3)
-    cs["dex"] = 0.7 * cs.get("dex", 0.0) + 0.3 * devx
-    cs["dey"] = 0.7 * cs.get("dey", 0.0) + 0.3 * devy
-    u = np.array([KP * ex + KD * cs["dex"], KP * ey + KD * cs["dey"]])
+        return KP * error
+    derivative = (error - cs.get("previous", error)) / max(dt, 1e-3)
+    cs["derivative"] = 0.7 * cs.get("derivative", np.zeros_like(error)) + 0.3 * derivative
+    u = KP * error + KD * cs["derivative"]
     if mode == "PID":
-        cs["ix"] = np.clip(cs.get("ix", 0.0) + ex * dt, -I_CLAMP, I_CLAMP)
-        cs["iy"] = np.clip(cs.get("iy", 0.0) + ey * dt, -I_CLAMP, I_CLAMP)
-        u += KI * np.array([cs["ix"], cs["iy"]])
-    cs["pex"], cs["pey"] = ex, ey
+        cs["integral"] = np.clip(
+            cs.get("integral", np.zeros_like(error)) + error * dt,
+            -I_CLAMP,
+            I_CLAMP,
+        )
+        u += KI * cs["integral"]
+    cs["previous"] = error.copy()
     return u
 
 
 def reset_pid(cs):
-    cs.update(ix=0.0, iy=0.0, pex=0.0, pey=0.0, dex=0.0, dey=0.0)
+    cs.clear()
 
 
 def nullspace_dq(q, limits, joints):
@@ -464,7 +550,7 @@ def sanitize_q(q_meas, q_ref, qd, limits, dt, v_prev, z_floor=TABLE_Z_M + 0.01):
 
 # --- FSM ---
 def update_fsm(state, det, mag, centered_cnt, lost_cnt):
-    if state == "ESTOP":
+    if state in ("HOLD", "ESTOP"):
         return state, centered_cnt, lost_cnt
     if det is None:
         lost_cnt += 1
@@ -504,7 +590,8 @@ def draw(frame, mask, det, ex, ey, meta):
     vis[0 : h // 4, 0 : w // 4] = inset
     lines = [
         f"state={meta['state']} ctrl={meta['ctrl']} fps={meta['fps']:.1f}",
-        f"ex={ex:.3f} ey={ey:.3f} |e|={meta['mag']:.3f}",
+        f"ex={ex:.3f} ey={ey:.3f} ez={meta.get('ez', 0.0):.3f} |e3|={meta['mag']:.3f}",
+        f"target area ratio={meta.get('area_ratio', 0.0):.2f}x",
         f"pan={np.degrees(meta['q'].get('shoulder_pan', 0)):.1f} "
         f"lift={np.degrees(meta['q'].get('shoulder_lift', 0)):.1f} "
         f"wf={np.degrees(meta['q'].get('wrist_flex', 0)):.1f}",
@@ -516,6 +603,38 @@ def draw(frame, mask, det, ex, ey, meta):
 
 
 # --- modes ---
+def mode_inspect(bus):
+    """Read and print joint positions with torque disabled; never sends a goal position."""
+    actual = bus.read_calibration()
+    calibration_match = bus.is_calibrated
+    limits = joint_limits_rad(load_calibration(ROBOT_NAME))
+    print(
+        f"port={PORT_ID} robot={ROBOT_NAME} torque=disabled "
+        f"calibration_match={calibration_match}"
+    )
+    if not calibration_match:
+        print("Expected file values versus values stored in the connected arm:")
+        for joint in JOINT_NAMES:
+            expected = bus.calibration[joint]
+            found = actual[joint]
+            print(
+                f"{joint:14s} expected(offset={expected.homing_offset:5d}, "
+                f"range={expected.range_min:4d}..{expected.range_max:4d})  "
+                f"arm(offset={found.homing_offset:5d}, range={found.range_min:4d}..{found.range_max:4d})"
+            )
+        print("Joint angles are not shown because normalization would use the wrong calibration.")
+        return
+    q = q_read(bus)
+    for joint in ARM_JOINTS:
+        lo, hi = limits[joint]
+        inside = lo <= q[joint] <= hi
+        print(
+            f"{joint:14s} {np.degrees(q[joint]):8.2f} deg  "
+            f"limits=[{np.degrees(lo):7.2f}, {np.degrees(hi):7.2f}]  "
+            f"{'OK' if inside else 'OUTSIDE'}"
+        )
+
+
 def mode_tune(_bus=None):
     cam = Cam()
     cv2.namedWindow("tune")
@@ -562,64 +681,138 @@ def centroid_only(cam):
     if f is None:
         return None
     mask, hsv = vision_pair(f)
-    return detect(mask, None, hsv)
+    det = detect(mask, None, hsv)
+    if det is not None:
+        det["area_frac"] = float(det["area"]) / float(f.shape[0] * f.shape[1])
+    return det
+
+
+def require_wrist_ready(q):
+    err_deg = abs(np.degrees(q["wrist_flex"] - WRIST_FLEX_HOLD_RAD))
+    if err_deg > WRIST_READY_TOL_DEG:
+        raise RuntimeError(
+            f"J4/wrist_flex is {np.degrees(q['wrist_flex']):.1f} deg; "
+            f"run --mode pose --arm first (required: 0 +/- {WRIST_READY_TOL_DEG:.0f} deg)."
+        )
+
+
+def mode_pose(bus):
+    """Slowly put J4 at zero while holding every other arm joint at its measured pose."""
+    require_matching_calibration(bus)
+    limits = joint_limits_rad(load_calibration(ROBOT_NAME))
+    q0 = q_read(bus)
+    lo, hi = limits["wrist_flex"]
+    if not lo <= WRIST_FLEX_HOLD_RAD <= hi:
+        raise RuntimeError(
+            "The loaded robot calibration does not permit J4=0. "
+            "Confirm that calibration_files/group_11.json belongs to this physical follower arm."
+        )
+    q1 = dict(q0)
+    q1["wrist_flex"] = WRIST_FLEX_HOLD_RAD
+    print(
+        f"Moving J4 slowly from {np.degrees(q0['wrist_flex']):.1f} deg "
+        f"to {np.degrees(WRIST_FLEX_HOLD_RAD):.1f} deg over {POSE_MOVE_S:.1f} s"
+    )
+    n = max(int(POSE_MOVE_S * 50), 1)
+    preload_and_enable(bus, q0, motors=("wrist_flex",))
+    try:
+        for k in range(1, n + 1):
+            s = 0.5 - 0.5 * np.cos(np.pi * k / n)
+            q_cmd(bus, {j: q0[j] + s * (q1[j] - q0[j]) for j in ARM_JOINTS})
+            time.sleep(POSE_MOVE_S / n)
+        qf = q_read(bus)
+        print(f"J4 final position: {np.degrees(qf['wrist_flex']):.1f} deg")
+    finally:
+        bus.disable_torque()
 
 
 def mode_probe(bus, joint):
-    if joint not in ARM_JOINTS:
-        raise SystemExit(f"Unknown joint {joint}")
+    if joint not in CTRL_JOINTS:
+        raise SystemExit(f"Probe joint must be one of {CTRL_JOINTS}")
+    require_matching_calibration(bus)
     cam = Cam()
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
     q0 = q_read(bus)
-    bus.enable_torque(num_retry=BUS_RETRIES)
+    require_wrist_ready(q0)
+    q0["wrist_flex"] = WRIST_FLEX_HOLD_RAD
+    preload_and_enable(bus, q0)
     d = np.deg2rad(3.0)
+    cur = dict(q0)
+
+    def glide(target, duration=0.8):
+        """Cosine-eased probe move, followed by a short settling pause."""
+        nonlocal cur
+        start = dict(cur)
+        n = max(int(duration * 50), 1)
+        for k in range(1, n + 1):
+            s = 0.5 - 0.5 * np.cos(np.pi * k / n)
+            q_cmd(bus, {m: start[m] + s * (target[m] - start[m]) for m in ARM_JOINTS})
+            time.sleep(duration / n)
+        cur = dict(target)
+        time.sleep(0.4)
+
     try:
         for sign in (+1, -1):
             q = dict(q0)
             q[joint] = np.clip(q0[joint] + sign * d, *limits[joint])
-            q_cmd(bus, q)
-            time.sleep(0.4)
+            glide(q)
             det = centroid_only(cam)
-            print(joint, sign, "centroid", det["centroid"] if det else None)
-        q_cmd(bus, q0)
+            if det:
+                print(
+                    joint,
+                    sign,
+                    "centroid",
+                    det["centroid"],
+                    "area_frac",
+                    f"{det['area_frac']:.5f}",
+                )
+            else:
+                print(joint, sign, "target not detected")
+        glide(q0)
     finally:
         cam.close()
         bus.disable_torque()
 
 
 def mode_calib(bus):
+    require_matching_calibration(bus)
     cam = Cam()
     time.sleep(0.4)
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
     q0 = q_read(bus)
-    J = calibrate_J(bus, cam, q0, list(CTRL_JOINTS), limits)
+    require_wrist_ready(q0)
+    q0["wrist_flex"] = WRIST_FLEX_HOLD_RAD
+    J, target_area_frac = calibrate_J(bus, cam, q0, list(CTRL_JOINTS), limits)
     print("J=\n", J)
+    print(f"target_area_frac={target_area_frac:.5f}")
     cam.close()
 
 
 def mode_analyze(path):
     import matplotlib.pyplot as plt
 
-    ts, exs, eys, mags, valid = [], [], [], [], []
+    ts, exs, eys, ezs, mags, valid = [], [], [], [], [], []
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             ts.append(float(row["t"]))
             exs.append(float(row["ex"]))
             eys.append(float(row["ey"]))
+            ezs.append(float(row.get("ez", 0.0)))
             mags.append(float(row["mag"]))
             valid.append(row["valid"] == "1")
     if not ts:
         raise SystemExit("empty log")
     dt = np.diff(ts)
     hz = 1.0 / np.median(dt[dt > 0]) if np.any(dt > 0) else 0.0
-    rmse = float(np.sqrt(np.mean(np.square(exs) + np.square(eys))))
-    mae = float(np.mean(np.abs(exs) + np.abs(eys)))
+    rmse = float(np.sqrt(np.mean(np.square(exs) + np.square(eys) + np.square(ezs))))
+    mae = float(np.mean(np.abs(exs) + np.abs(eys) + np.abs(ezs)))
     in_tol = 100.0 * np.mean(np.array(mags) < CENTER_TOL)
     det_rate = 100.0 * np.mean(valid)
     print(f"RMSE={rmse:.4f} MAE={mae:.4f} in_tol%={in_tol:.1f} det%={det_rate:.1f} hz={hz:.1f}")
     fig, ax = plt.subplots(2, 1, sharex=True)
     ax[0].plot(ts, exs, label="ex")
     ax[0].plot(ts, eys, label="ey")
+    ax[0].plot(ts, ezs, label="ez(depth)")
     ax[0].legend()
     ax[1].plot(ts, mags)
     ax[1].set_ylabel("|e|")
@@ -627,20 +820,32 @@ def mode_analyze(path):
     plt.show()
 
 
-def run_loop(bus, log_path=None):
+def run_loop(bus, log_path=None, autonomous_motion=False):
+    if autonomous_motion:
+        require_matching_calibration(bus)
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
     cam = Cam()
     loaded = load_J()
     joints = list(CTRL_JOINTS)
+    if autonomous_motion and loaded is None:
+        cam.close()
+        raise RuntimeError(
+            "No valid Jacobian calibration for J1-J3. Run --mode calib --arm before --mode run --arm."
+        )
     J = loaded[0] if loaded else default_J()
+    target_area_frac = loaded[2] if loaded else None
     ctrl_mode = "PD"
-    state, centered_cnt, lost_cnt = "WAIT", 0, 0
-    ema, cs, v_prev = (0.0, 0.0), {}, {j: 0.0 for j in CTRL_JOINTS}
+    state = "HOLD" if autonomous_motion else "WAIT"
+    centered_cnt, lost_cnt = 0, 0
+    ema, cs, v_prev = np.zeros(FEATURE_DIM), {}, {j: 0.0 for j in CTRL_JOINTS}
     reset_pid(cs)
     dq_filt = np.zeros(len(CTRL_JOINTS))
     prev_pix = None
     q = q_read(bus)
+    if autonomous_motion:
+        require_wrist_ready(q)
     q_hold = dict(q)
+    q_hold["wrist_flex"] = WRIST_FLEX_HOLD_RAD
     q_hist, b_ref, J0, stall_t, bus_err = [], None, J.copy(), {}, 0
     z0 = float(tool_pos(q)[2])
     z_floor = min(TABLE_Z_M + 0.01, z0 - 0.05)  # FK z can be offset after a motor recalibration
@@ -650,10 +855,12 @@ def run_loop(bus, log_path=None):
     if log_path:
         log_f = open(log_path, "w", newline="")
         writer = csv.writer(log_f)
-        writer.writerow(["t", "ex", "ey", "mag", "valid", "state", "ctrl", "pan", "wf"])
+        writer.writerow([
+            "t", "ex", "ey", "ez", "mag", "area_ratio", "valid", "state", "ctrl", "pan", "wf"
+        ])
     t_prev, fps_t, fps_n = time.time(), time.time(), 0
     cv2.namedWindow("vs")
-    bus.enable_torque(num_retry=BUS_RETRIES) if AUTONOMOUS_MOTION else None
+    preload_and_enable(bus, q_hold) if autonomous_motion else None
 
     def send(qc):  # a dropped write is retried next frame; only persistent failure aborts
         nonlocal bus_err
@@ -686,9 +893,17 @@ def run_loop(bus, log_path=None):
             else:
                 mask, hsv = vision_pair(frame)
                 det = detect(mask, prev_pix, hsv)
-            ex = ey = mag = 0.0
+            ex = ey = ez = mag = 0.0
+            area_ratio = 0.0
             if det:
-                ex, ey, mag, ema = norm_error(det, ema)
+                area_frac = float(det["area"]) / float(frame.shape[0] * frame.shape[1])
+                if target_area_frac is None:
+                    target_area_frac = area_frac
+                error = image_feature(det, frame.shape) - target_feature(target_area_frac)
+                ema = EMA_A * error + (1.0 - EMA_A) * ema
+                ex, ey, ez = (float(v) for v in ema)
+                mag = float(np.linalg.norm(ema))
+                area_ratio = area_frac / target_area_frac
                 prev_pix = det["centroid"]
             state, centered_cnt, lost_cnt = update_fsm(state, det, mag, centered_cnt, lost_cnt)
 
@@ -696,23 +911,33 @@ def run_loop(bus, log_path=None):
             if key == ord("q"):
                 break
             if key == ord(" "):
-                state = "ESTOP"
-                bus.disable_torque()
+                state = "HOLD"
+                q_hold = dict(q)
+                send(q_hold)
+                print("HOLD: tracking stopped; torque remains enabled.")
+            elif key == ord("g") and autonomous_motion and state == "HOLD":
+                state = "TRACK"
+                centered_cnt = lost_cnt = 0
+                reset_pid(cs)
+                print("TRACKING ENABLED")
             elif key == ord("p"):
                 ctrl_mode = "P"
             elif key == ord("d"):
                 ctrl_mode = "PD"
             elif key == ord("i"):
                 ctrl_mode = "PID"
-            elif key == ord("c") and state in ("WAIT", "CENTERED"):
-                J = calibrate_J(bus, cam, q, joints, limits)
+            elif key == ord("c") and autonomous_motion and state in ("WAIT", "CENTERED", "HOLD"):
+                J, target_area_frac = calibrate_J(bus, cam, q, joints, limits)
                 J0 = J.copy()
-                bus.enable_torque(num_retry=BUS_RETRIES)
                 q_hold = q_read(bus)
+                q_hold["wrist_flex"] = WRIST_FLEX_HOLD_RAD
+                preload_and_enable(bus, q_hold)
             if state == "LOST":
+                prev_pix = None
+                ema = np.zeros(FEATURE_DIM)
                 reset_pid(cs)
                 dq_filt = np.zeros(len(CTRL_JOINTS))
-                prev_pix, J = None, J0.copy()
+                J = J0.copy()
 
             try:
                 q_meas = q_read(bus)
@@ -726,18 +951,18 @@ def run_loop(bus, log_path=None):
             for j in ARM_JOINTS:
                 q[j] = q_meas[j]
             for j in joints:  # stalled on a mechanical stop / overload trip: stop pushing, re-arm torque
-                if AUTONOMOUS_MOTION and state != "ESTOP" and abs(q_hold[j] - q[j]) > 0.8 * MAX_LEAD:
+                if autonomous_motion and state != "ESTOP" and abs(q_hold[j] - q[j]) > 0.8 * MAX_LEAD:
                     stall_t.setdefault(j, now)
                     if now - stall_t[j] > STALL_S:
                         print(f"{j} stalled ({np.degrees(q_hold[j] - q[j]):.1f} deg behind), re-syncing")
                         q_hold[j], v_prev[j] = q[j], 0.0
                         stall_t.pop(j)
-                        bus.enable_torque(num_retry=BUS_RETRIES)
+                        preload_and_enable(bus, q_hold)
                 else:
                     stall_t.pop(j, None)
             q_hist = (q_hist + [(now, np.array([q[j] for j in joints]))])[-40:]
             if det and state == "TRACK" and BROYDEN_A > 0 and not USE_ANALYTIC_J:
-                f = (np.array(det["centroid"]) - [CAM_W / 2, CAM_H / 2]) / [CAM_W / 2, CAM_H / 2]
+                f = image_feature(det, frame.shape)
                 qf = min(q_hist, key=lambda h: abs(h[0] - ft))[1]  # joints at frame capture time
                 if b_ref is None:
                     b_ref = (f, qf)
@@ -752,7 +977,7 @@ def run_loop(bus, log_path=None):
                 b_ref = None
             cmd = None
             if (
-                AUTONOMOUS_MOTION
+                autonomous_motion
                 and state == "TRACK"
                 and det
                 and mag > DEADBAND
@@ -761,10 +986,12 @@ def run_loop(bus, log_path=None):
                 if USE_ANALYTIC_J:
                     J_use = analytic_image_jacobian(ex, ey, q, joints)
                 else:
-                    J_use = J
-                u = pid_step(cs, ex, ey, dt, ctrl_mode)
-                if J_use.shape[1] != len(joints):
-                    J_use = default_J()
+                    J_use = J.copy()
+                    J_use[0, 1:] = 0.0
+                    J_use[1:, 0] = 0.0
+                u = pid_step(cs, np.array([ex, ey, ez]), dt, ctrl_mode)
+                if J_use.shape != (FEATURE_DIM, len(joints)):
+                    raise RuntimeError(f"Unsafe Jacobian shape {J_use.shape}; expected {(FEATURE_DIM, len(joints))}")
                 dq_raw, act = solve_dq(J_use, u, q_hold, limits, joints)
                 if NULLSPACE_GAIN > 0 and act.all():
                     J_p = dls_pinv(J_use)
@@ -784,13 +1011,22 @@ def run_loop(bus, log_path=None):
                 why = "hold" if state != "TRACK" else "deadband"
                 v_prev = {j: 0.0 for j in CTRL_JOINTS}
                 dq_filt = np.zeros(len(CTRL_JOINTS))
-                if state != "ESTOP" and AUTONOMOUS_MOTION:
+                if state != "ESTOP" and autonomous_motion:
                     send(q_hold)
-            if not AUTONOMOUS_MOTION:
-                why = "AUTONOMOUS_MOTION=False"
+            if not autonomous_motion:
+                why = "DISARMED (--arm not supplied)"
 
-            meta = {"state": state, "ctrl": ctrl_mode, "fps": fps, "mag": mag, "q": q, "why": why,
-                    "dq": np.degrees(dq_filt)}
+            meta = {
+                "state": state,
+                "ctrl": ctrl_mode,
+                "fps": fps,
+                "mag": mag,
+                "ez": ez,
+                "area_ratio": area_ratio,
+                "q": q,
+                "why": why,
+                "dq": np.degrees(dq_filt),
+            }
             if frame is not None:
                 if mask is None:
                     mask = segment(frame)
@@ -801,7 +1037,9 @@ def run_loop(bus, log_path=None):
                         now,
                         ex,
                         ey,
+                        ez,
                         mag,
+                        area_ratio,
                         int(det is not None),
                         state,
                         ctrl_mode,
@@ -819,21 +1057,36 @@ def run_loop(bus, log_path=None):
 
 
 def main():
+    global PORT_ID, CAM_IDX
     os.chdir(Path(__file__).resolve().parent)
     ap = argparse.ArgumentParser(description="SO-101 visual servoing")
-    ap.add_argument("--mode", choices=("run", "tune", "probe", "calib", "analyze"), default="run")
+    ap.add_argument(
+        "--mode",
+        choices=("inspect", "run", "tune", "pose", "probe", "calib", "analyze"),
+        default="run",
+    )
+    ap.add_argument("--port", default=PORT_ID, help="Follower controller port, e.g. /dev/cu.usbmodem...")
+    ap.add_argument("--camera-index", type=int, default=CAM_IDX)
+    ap.add_argument("--arm", action="store_true", help="Explicitly permit motor torque/motion")
     ap.add_argument("--joint", default="shoulder_pan")
     ap.add_argument("--log", default="")
     ap.add_argument("--log-in", dest="log_in", default="")
     args = ap.parse_args()
+    PORT_ID, CAM_IDX = args.port, args.camera_index
     if args.mode == "tune":
         return mode_tune()
     if args.mode == "analyze":
         return mode_analyze(args.log_in or args.log or "logs/run.csv")
+    if args.mode in ("pose", "probe", "calib") and not args.arm:
+        ap.error(f"--mode {args.mode} can move the robot and therefore requires the explicit --arm flag")
     cal = load_calibration(ROBOT_NAME)
     bus = connect_bus(cal)
     try:
-        if args.mode == "probe":
+        if args.mode == "inspect":
+            mode_inspect(bus)
+        elif args.mode == "pose":
+            mode_pose(bus)
+        elif args.mode == "probe":
             mode_probe(bus, args.joint)
         elif args.mode == "calib":
             mode_calib(bus)
@@ -842,7 +1095,7 @@ def main():
             if log:
                 Path("logs").mkdir(exist_ok=True)
                 log = str(Path("logs") / Path(log).name)
-            run_loop(bus, log or None)
+            run_loop(bus, log or None, autonomous_motion=args.arm)
     finally:
         if bus.is_connected:
             bus.disconnect(disable_torque=True)

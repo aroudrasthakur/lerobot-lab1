@@ -21,7 +21,7 @@ PORT_ID = os.environ.get("SO101_PORT", "")
 ROBOT_NAME = "group_11"
 JOINT_NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 ARM_JOINTS = JOINT_NAMES[:5]
-# Professor update: track with J1-J3 and hold J4 at zero so the camera points outward.
+# Professor update: track with J1-J3 while holding J4 at a fixed, configured camera pitch.
 CTRL_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex")
 WRIST_FLEX_HOLD_RAD = np.deg2rad(40.0)
 WRIST_READY_TOL_DEG = 5.0
@@ -692,19 +692,19 @@ def require_wrist_ready(q):
     if err_deg > WRIST_READY_TOL_DEG:
         raise RuntimeError(
             f"J4/wrist_flex is {np.degrees(q['wrist_flex']):.1f} deg; "
-            f"run --mode pose --arm first (required: 0 +/- {WRIST_READY_TOL_DEG:.0f} deg)."
+            f"run --mode pose --arm first (required: {np.degrees(WRIST_FLEX_HOLD_RAD):.1f} +/- {WRIST_READY_TOL_DEG:.0f} deg)."
         )
 
 
 def mode_pose(bus):
-    """Slowly put J4 at zero while holding every other arm joint at its measured pose."""
+    """Slowly put J4 at the configured hold angle while holding every other arm joint at its measured pose."""
     require_matching_calibration(bus)
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
     q0 = q_read(bus)
     lo, hi = limits["wrist_flex"]
     if not lo <= WRIST_FLEX_HOLD_RAD <= hi:
         raise RuntimeError(
-            "The loaded robot calibration does not permit J4=0. "
+            "The loaded robot calibration does not permit the configured J4 hold angle. "
             "Confirm that calibration_files/group_11.json belongs to this physical follower arm."
         )
     q1 = dict(q0)

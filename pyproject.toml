@@ -7,5 +7,4 @@ dependencies = [
     "mujoco>=3.3",
     "numpy>=1.26",
     "opencv-python>=4.8",
-    "matplotlib>=3.8",
 ]

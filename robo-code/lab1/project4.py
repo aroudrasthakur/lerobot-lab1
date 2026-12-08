@@ -18,7 +18,6 @@ PORT_ID = os.environ.get("SO101_PORT", "")
 ROBOT_NAME = "group_11"
 JOINT_NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 ARM_JOINTS = JOINT_NAMES[:5]
-# Professor update: track with J1-J3 while holding J4 at a fixed, configured camera pitch.
 CTRL_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex")
 WRIST_FLEX_HOLD_RAD = np.deg2rad(40.0)
 WRIST_READY_TOL_DEG = 5.0
@@ -28,10 +27,9 @@ MOTOR_RES = 4096
 JOINT_MARGIN_DEG = 3.0
 CAM_IDX = int(os.environ.get("SO101_CAMERA_INDEX", "0"))
 CAM_W, CAM_H = 640, 480
-CAM_SET_RES = False  # cap.set can hang on some UVC cameras (Windows)
+CAM_SET_RES = False
 FRAME_STALE_S = 0.5
 BLUR_K = 3
-# Tight saturated red wedges only (H is 0–179 in OpenCV)
 HSV_RANGES = ((0, 120, 70), (6, 255, 255), (176, 120, 70), (179, 255, 255))
 RED_MIN_MEAN_S = 105
 MORPH_K = 3
@@ -42,33 +40,33 @@ CENTER_TOL = 0.04
 CENTER_TOL_EXIT = 0.06
 CENTER_FRAMES = 5
 LOST_FRAMES = 12
-KP, KD, KI = 1.05, 0.18, 0.04
+KP, KD, KI = 1.30, 0.18, 0.04
 CMD_DQ_SMOOTH = 0.55
 I_CLAMP = 2.0
 J_LAMBDA = 0.20
-J_DELTA_DEG = 5.0  # sweep is center +/- this
-J_SAMPLES = 4  # points per sweep direction; reverse sweep reduces drift/hysteresis bias
-J_MOVE_S = 0.8  # eased move time between points
+J_DELTA_DEG = 5.0
+J_SAMPLES = 4
+J_MOVE_S = 0.8
 J_SETTLE_S = 0.5
-J_MIN_COL = 0.3  # |dfeature/dq| below this means the joint/camera didn't really move
-J_MIN_SINGULAR_RATIO = 0.015  # reject effectively rank-deficient 3D calibrations
+J_MIN_COL = 0.3
+J_MIN_SINGULAR_RATIO = 0.015
 J_CALIB_PATH = "jacobian_calib.json"
 USE_ANALYTIC_J = False
 TARGET_Z_M = 0.25
 FEATURE_DIM = 3
 FEATURE_SAMPLES = 3
-DEPTH_FEATURE_SCALE = 0.5  # 0.5*log(area fraction) is approximately -log(depth)
+DEPTH_FEATURE_SCALE = 0.5
 AREA_EPS = 1e-9
-VEL_LIMIT = {j: 0.06 for j in CTRL_JOINTS}
+VEL_LIMIT = {j: 0.10 for j in CTRL_JOINTS}
 ACC_LIMIT = {j: 0.25 for j in CTRL_JOINTS}
-MAX_LEAD = np.deg2rad(4.0)  # max commanded-vs-measured gap (servo sag/deadband vs windup)
-BROYDEN_A = 0.0  # moving targets corrupt online secant updates; keep the calibrated J fixed
-BROYDEN_MIN_DEG = 1.5  # joint motion needed before an update (rejects noise)
-LIMIT_TOL = np.deg2rad(0.5)  # within this of a limit a joint counts as pinned
-STALL_S = 1.0  # servo lagging its command by ~MAX_LEAD this long = stalled on a stop
-BUS_ERR_MAX = 20  # consecutive serial failures before giving up
+MAX_LEAD = np.deg2rad(4.0)
+BROYDEN_A = 0.0
+BROYDEN_MIN_DEG = 1.5
+LIMIT_TOL = np.deg2rad(0.5)
+STALL_S = 1.0
+BUS_ERR_MAX = 20
 TABLE_Z_M, BASE_R_M = 0.0, 0.22
-NULLSPACE_GAIN = 0.0  # >0 drifts the image: J is only locally valid
+NULLSPACE_GAIN = 0.0
 T_TOOL_CAM = np.array([
     [1, 0, 0, 0.0],
     [0, 1, 0, 0.0],
@@ -130,7 +128,6 @@ def q_cmd(bus, q_rad: dict[str, float]):
 
 
 def preload_and_enable(bus, q_rad, motors=ARM_JOINTS):
-    """Set safe goal registers while torque is off, then enable only requested motors."""
     q_cmd(bus, q_rad)
     bus.enable_torque(list(motors), num_retry=BUS_RETRIES)
 
@@ -235,7 +232,7 @@ def vision_pair(frame, ranges=HSV_RANGES):
     hsv = cv2.cvtColor(_blur_bgr(frame), cv2.COLOR_BGR2HSV)
     return mask_from_hsv(hsv, ranges), hsv
 
-
+# For tuning - not in run loop
 def hsv_mask(frame, ranges=HSV_RANGES, morph=True):
     _, hsv = vision_pair(frame, ranges)
     return mask_from_hsv(hsv, ranges, morph)
@@ -250,7 +247,7 @@ def detect(mask, prev=None, hsv=None):
     n, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
     h, w = mask.shape[:2]
     cx0, cy0 = w / 2, h / 2
-    best, best_s = None, -np.inf  # prev only ranks blobs; it must never veto a reappearing cube
+    best, best_s = None, -np.inf
     for i in range(1, n):
         area = stats[i, cv2.CC_STAT_AREA]
         if area < MIN_AREA:
@@ -815,7 +812,7 @@ def run_loop(bus, autonomous_motion=False):
     cv2.namedWindow("vs")
     preload_and_enable(bus, q_hold) if autonomous_motion else None
 
-    def send(qc):  # a dropped write is retried next frame; only persistent failure aborts
+    def send(qc):
         nonlocal bus_err
         try:
             q_cmd(bus, qc)
@@ -828,6 +825,7 @@ def run_loop(bus, autonomous_motion=False):
 
     try:
         while True:
+            # cam input
             frame, ft = cam.get()
             now = time.time()
             dt = max(now - t_prev, 1e-3)
@@ -844,6 +842,7 @@ def run_loop(bus, autonomous_motion=False):
             if stale or frame is None:
                 det = None
             else:
+                # get the mask
                 mask, hsv = vision_pair(frame)
                 det = detect(mask, prev_pix, hsv)
             ex = ey = ez = mag = 0.0
@@ -852,14 +851,21 @@ def run_loop(bus, autonomous_motion=False):
                 area_frac = float(det["area"]) / float(frame.shape[0] * frame.shape[1])
                 if target_area_frac is None:
                     target_area_frac = area_frac
+                
+                # get the error x, y, area
                 error = image_feature(det, frame.shape) - target_feature(target_area_frac)
+
+                # error smoothing to prevent fluctuations
                 ema = EMA_A * error + (1.0 - EMA_A) * ema
                 ex, ey, ez = (float(v) for v in ema)
+
+                # magnitude, stop tracking at 0.04, restart if exceeds 0.06
                 mag = float(np.linalg.norm(ema))
                 area_ratio = area_frac / target_area_frac
                 prev_pix = det["centroid"]
             state, centered_cnt, lost_cnt = update_fsm(state, det, mag, centered_cnt, lost_cnt)
 
+            # keyboard input
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
@@ -892,6 +898,7 @@ def run_loop(bus, autonomous_motion=False):
                 dq_filt = np.zeros(len(CTRL_JOINTS))
                 J = J0.copy()
 
+            # bus input
             try:
                 q_meas = q_read(bus)
                 bus_err = 0
@@ -929,6 +936,8 @@ def run_loop(bus, autonomous_motion=False):
             else:
                 b_ref = None
             cmd = None
+            # if autonomous motion is enabled, and the state is TRACK, and the detection is valid, and the magnitude is greater than the deadband, and the state is not ESTOP
+            # control input
             if (
                 autonomous_motion
                 and state == "TRACK"

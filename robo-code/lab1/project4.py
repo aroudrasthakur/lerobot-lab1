@@ -1,9 +1,6 @@
-# project4.py — SO-101 image-based visual servoing (self-contained; DH aligned with project2).
-# Bring-up: tune -> pose --arm -> probe --arm -> calib --arm -> run --arm -> analyze.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import threading
@@ -509,8 +506,6 @@ def nullspace_dq(q, limits, joints):
 
 
 def solve_dq(J, u, q, limits, joints):
-    # joints pinned at a limit and pushing outward are dropped so the others take up their share;
-    # they rejoin automatically as soon as the solve asks them to move back inward
     act = np.ones(len(joints), bool)
     while True:
         dq = np.zeros(len(joints))
@@ -524,7 +519,6 @@ def solve_dq(J, u, q, limits, joints):
 
 
 def J_ok(Jn, J0):
-    # reject online updates that flip a column, blow it up/collapse it, or make J near-singular
     r = np.linalg.norm(Jn, axis=0) / np.maximum(np.linalg.norm(J0, axis=0), 1e-6)
     s, s0 = np.linalg.svd(Jn, compute_uv=False), np.linalg.svd(J0, compute_uv=False)
     return bool(np.all((r > 0.33) & (r < 3.0)) and np.all(np.sum(Jn * J0, axis=0) > 0)
@@ -604,7 +598,6 @@ def draw(frame, mask, det, ex, ey, meta):
 
 # --- modes ---
 def mode_inspect(bus):
-    """Read and print joint positions with torque disabled; never sends a goal position."""
     actual = bus.read_calibration()
     calibration_match = bus.is_calibrated
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
@@ -697,7 +690,6 @@ def require_wrist_ready(q):
 
 
 def mode_pose(bus):
-    """Slowly put J4 at the configured hold angle while holding every other arm joint at its measured pose."""
     require_matching_calibration(bus)
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
     q0 = q_read(bus)
@@ -788,39 +780,7 @@ def mode_calib(bus):
     cam.close()
 
 
-def mode_analyze(path):
-    import matplotlib.pyplot as plt
-
-    ts, exs, eys, ezs, mags, valid = [], [], [], [], [], []
-    with open(path, newline="") as f:
-        for row in csv.DictReader(f):
-            ts.append(float(row["t"]))
-            exs.append(float(row["ex"]))
-            eys.append(float(row["ey"]))
-            ezs.append(float(row.get("ez", 0.0)))
-            mags.append(float(row["mag"]))
-            valid.append(row["valid"] == "1")
-    if not ts:
-        raise SystemExit("empty log")
-    dt = np.diff(ts)
-    hz = 1.0 / np.median(dt[dt > 0]) if np.any(dt > 0) else 0.0
-    rmse = float(np.sqrt(np.mean(np.square(exs) + np.square(eys) + np.square(ezs))))
-    mae = float(np.mean(np.abs(exs) + np.abs(eys) + np.abs(ezs)))
-    in_tol = 100.0 * np.mean(np.array(mags) < CENTER_TOL)
-    det_rate = 100.0 * np.mean(valid)
-    print(f"RMSE={rmse:.4f} MAE={mae:.4f} in_tol%={in_tol:.1f} det%={det_rate:.1f} hz={hz:.1f}")
-    fig, ax = plt.subplots(2, 1, sharex=True)
-    ax[0].plot(ts, exs, label="ex")
-    ax[0].plot(ts, eys, label="ey")
-    ax[0].plot(ts, ezs, label="ez(depth)")
-    ax[0].legend()
-    ax[1].plot(ts, mags)
-    ax[1].set_ylabel("|e|")
-    fig.tight_layout()
-    plt.show()
-
-
-def run_loop(bus, log_path=None, autonomous_motion=False):
+def run_loop(bus, autonomous_motion=False):
     if autonomous_motion:
         require_matching_calibration(bus)
     limits = joint_limits_rad(load_calibration(ROBOT_NAME))
@@ -851,13 +811,6 @@ def run_loop(bus, log_path=None, autonomous_motion=False):
     z_floor = min(TABLE_Z_M + 0.01, z0 - 0.05)  # FK z can be offset after a motor recalibration
     if z0 < TABLE_Z_M + 0.01:
         print(f"FK says tool z={z0:.3f} m at start (below table): floor relaxed to {z_floor:.3f} m")
-    writer, log_f = None, None
-    if log_path:
-        log_f = open(log_path, "w", newline="")
-        writer = csv.writer(log_f)
-        writer.writerow([
-            "t", "ex", "ey", "ez", "mag", "area_ratio", "valid", "state", "ctrl", "pan", "wf"
-        ])
     t_prev, fps_t, fps_n = time.time(), time.time(), 0
     cv2.namedWindow("vs")
     preload_and_enable(bus, q_hold) if autonomous_motion else None
@@ -1031,25 +984,7 @@ def run_loop(bus, log_path=None, autonomous_motion=False):
                 if mask is None:
                     mask = segment(frame)
                 cv2.imshow("vs", draw(frame, mask, det, ex, ey, meta))
-            if writer:
-                writer.writerow(
-                    [
-                        now,
-                        ex,
-                        ey,
-                        ez,
-                        mag,
-                        area_ratio,
-                        int(det is not None),
-                        state,
-                        ctrl_mode,
-                        np.degrees(q.get("shoulder_pan", 0)),
-                        np.degrees(q.get("wrist_flex", 0)),
-                    ]
-                )
     finally:
-        if log_f:
-            log_f.close()
         cam.close()
         cv2.destroyAllWindows()
         if bus.is_connected:
@@ -1062,21 +997,17 @@ def main():
     ap = argparse.ArgumentParser(description="SO-101 visual servoing")
     ap.add_argument(
         "--mode",
-        choices=("inspect", "run", "tune", "pose", "probe", "calib", "analyze"),
+        choices=("inspect", "run", "tune", "pose", "probe", "calib"),
         default="run",
     )
     ap.add_argument("--port", default=PORT_ID, help="Follower controller port, e.g. /dev/cu.usbmodem...")
     ap.add_argument("--camera-index", type=int, default=CAM_IDX)
     ap.add_argument("--arm", action="store_true", help="Explicitly permit motor torque/motion")
     ap.add_argument("--joint", default="shoulder_pan")
-    ap.add_argument("--log", default="")
-    ap.add_argument("--log-in", dest="log_in", default="")
     args = ap.parse_args()
     PORT_ID, CAM_IDX = args.port, args.camera_index
     if args.mode == "tune":
         return mode_tune()
-    if args.mode == "analyze":
-        return mode_analyze(args.log_in or args.log or "logs/run.csv")
     if args.mode in ("pose", "probe", "calib") and not args.arm:
         ap.error(f"--mode {args.mode} can move the robot and therefore requires the explicit --arm flag")
     cal = load_calibration(ROBOT_NAME)
@@ -1091,11 +1022,7 @@ def main():
         elif args.mode == "calib":
             mode_calib(bus)
         else:
-            log = args.log
-            if log:
-                Path("logs").mkdir(exist_ok=True)
-                log = str(Path("logs") / Path(log).name)
-            run_loop(bus, log or None, autonomous_motion=args.arm)
+            run_loop(bus, autonomous_motion=args.arm)
     finally:
         if bus.is_connected:
             bus.disconnect(disable_torque=True)
